@@ -54,7 +54,7 @@ var __spreadValues = (a, b) => {
 var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
 const { useState, useMemo, useRef, useEffect } = React;
 const IS_TEST = typeof window !== "undefined" && /test/i.test(window.location.hostname + window.location.pathname);
-const APP_VERSION = 303;
+const APP_VERSION = 304;
 const SAFE_MIN_VERSION = 149;
 const DATA_DOC = IS_TEST ? "test_main" : "main";
 const RECORD_CHUNK_SIZE = 400;
@@ -1558,6 +1558,55 @@ const seedOrders = [
   mkOrder({ id: "o3", customerId: "c3", senderName: "\uC774\uC218\uC544", senderPhone: "010-3392-6611", recipName: "\uC774\uC218\uC544", recipPhone: "010-3392-6611", address: "\uACBD\uAE30\uB3C4 \uACE0\uC591\uC2DC \uC77C\uC0B0\uB3D9\uAD6C \uC0B0\uD669\uB85C 12", items: [{ productId: "p4", qty: 1 }, { productId: "p1", qty: 1 }], status: "shipped", invoiceNo: "6829-1145-2207", courier: "\uC6B0\uCCB4\uAD6D\uD0DD\uBC30", createdAt: "06.21 08:55", orderDate: "2026-06-21" }),
   mkOrder({ id: "o4", customerId: "c1", senderName: "\uAE40\uBBFC\uC9C0", senderPhone: "010-2231-9087", recipName: "\uC5C4\uB9C8", recipPhone: "010-9911-2230", address: "\uACBD\uAE30\uB3C4 \uACE0\uC591\uC2DC \uC77C\uC0B0\uB3D9\uAD6C \uC5F0\uB9AC\uC9C0\uB85C 50 103\uB3D9 2302\uD638", items: [{ productId: "p2", qty: 3 }], status: "pending", createdAt: "06.22 10:02", orderDate: "2026-06-22", message: "\uBC1B\uB294\uBD84: \uC5C4\uB9C8\n\uBC1B\uB294\uBD84 \uC5F0\uB77D\uCC98: 010-9911-2230\n\uC8FC\uC18C: \uACBD\uAE30\uB3C4 \uACE0\uC591\uC2DC \uC77C\uC0B0\uB3D9\uAD6C \uC5F0\uB9AC\uC9C0\uB85C 50 103\uB3D9 2302\uD638\n\uCE74\uD398\uB77C\uB5BC 3\uAC1C" })
 ];
+// v304: 사진 글자 읽기 — 폰 앱(3.2 이상)이면 구글 한글 인식(폰 안에서, 무료), 아니면 예전 방식(Tesseract)
+function imageFileToJpeg(file, maxSide) {
+  return new Promise((resolve) => {
+    try {
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const long = Math.max(img.width, img.height) || 1;
+            const sc = long > maxSide ? maxSide / long : 1;
+            const c = document.createElement("canvas");
+            c.width = Math.max(1, Math.round(img.width * sc)); c.height = Math.max(1, Math.round(img.height * sc));
+            c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+            resolve(c.toDataURL("image/jpeg", 0.9));
+          } catch (e) { resolve(ev.target.result); }
+        };
+        img.onerror = () => resolve(ev.target.result);
+        img.src = ev.target.result;
+      };
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(file);
+    } catch (e) { resolve(null); }
+  });
+}
+let __ocrSeq = 0;
+const __ocrWait = {};
+function hasNativeOcr() { try { return !!(window.JoassamApp && typeof window.JoassamApp.ocrImage === "function" && (typeof window.JoassamApp.hasOcr !== "function" || window.JoassamApp.hasOcr())); } catch (e) { return false; } }
+function nativeOcr(dataUrl) {
+  return new Promise((resolve, reject) => {
+    const id = ++__ocrSeq;
+    const t = setTimeout(() => { delete __ocrWait[id]; reject(new Error("ocr_timeout")); }, 45000);
+    __ocrWait[id] = (text, err) => { clearTimeout(t); delete __ocrWait[id]; if (err) reject(new Error(String(err))); else resolve(String(text || "")); };
+    window.__joassamOcrDone = (i, text, err) => { const f = __ocrWait[i]; if (f) f(text, err); };
+    try { window.JoassamApp.ocrImage(id, String(dataUrl || "")); } catch (e) { clearTimeout(t); delete __ocrWait[id]; reject(e); }
+  });
+}
+async function runOcr(file) {
+  if (hasNativeOcr()) {
+    try {
+      const jpg = await imageFileToJpeg(file, 2400);
+      if (jpg) { const text = await nativeOcr(jpg); if (text && text.trim()) return { text, engine: "google" }; }
+    } catch (e) {}
+  }
+  if (typeof Tesseract === "undefined") throw new Error("no_ocr");
+  const pre = await preprocessForOcr(file);
+  const { data } = await Tesseract.recognize(pre || file, "kor+eng");
+  return { text: (data && data.text) || "", engine: "tesseract" };
+}
 function preprocessForOcr(file) {
   return new Promise((resolve) => {
     const reader = new FileReader();
@@ -1737,6 +1786,7 @@ function __isAddrLine(s) {
   // v287: "1키로", "2킬로" 같은 수량은 '…로' 도로명으로 보지 않음
   const t = String(s || "").replace(/\d+(?:\.\d+)?\s*(?:kg|㎏|키로|킬로|그램|박스|개|봉|팩|세트|병)/gi, " ").replace(/\s+/g, " ").trim();
   if (!t) return false;
+  if (/(입금|계좌|송금|이체|결제|카드)/.test(t)) return false; // v304: "입금했어요 농협 123-…"은 주소가 아님
   if (/^[가-힣]{2,4}$/.test(t) && __nameOK(t, true)) return false;
   // v298: "임덕호 010-…"처럼 이름이 '호·동·리·로'로 끝나도 전화번호와 같은 줄의 이름이면 주소가 아님
   { const t2 = t.replace(/0\d{1,3}[-\s.]?\d{3,4}[-\s.]?\d{4}/g, " ").replace(/\s+/g, " ").trim(); if (t2 !== t && /^[가-힣]{2,4}$/.test(t2) && __nameOK(t2, true)) return false; }
@@ -1753,7 +1803,10 @@ function __isQtyLine(s) {
 function smartParseBlock(rawLines) {
   const PHONE_G = /01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}/;
   const lines = [];
-  (rawLines || []).forEach((l) => { const c = __stripChatNoise(l); if (!c) return; if (/[\/|]/.test(c) || (/,/.test(c) && /01[016789]/.test(c))) c.split(/\s*[\/|,]\s*/).forEach((p) => { if (p.trim()) lines.push(p.trim()); }); else lines.push(c); });
+  (rawLines || []).forEach((l0) => { let l = l0;
+    // v304: "홍길동 010-… 서울 송파구 올림픽로 300 채소2kg 1박스"처럼 주소 뒤에 상품이 붙은 한 줄 → 상품 부분은 따로 떼어 냄
+    try { const qm = String(l).match(/^(.*?\S)\s+([가-힣A-Za-z]{1,10}\s*\d+(?:\.\d+)?\s*(?:kg|㎏|키로|킬로|그램|g)(?![a-z]).*)$/i); if (qm && __isAddrLine(qm[1]) && !/(로|길)$/.test(qm[1].trim())) { lines.push(qm[1]); l = qm[2]; } } catch (e) {}
+    const c = __stripChatNoise(l); if (!c) return; if (/[\/|]/.test(c) || (/,/.test(c) && /01[016789]/.test(c))) c.split(/\s*[\/|,]\s*/).forEach((p) => { if (p.trim()) lines.push(p.trim()); }); else lines.push(c); });
   let phone = "", phoneIdx = -1;
   for (let i = 0; i < lines.length; i++) { const m = lines[i].match(PHONE_G); if (m) { phone = m[0].replace(/[^0-9]/g, ""); phoneIdx = i; break; } }
   let labelName = "", labelAddr = "", addrLabelAt = -1;
@@ -1798,15 +1851,28 @@ function smartParseBlock(rawLines) {
     if (prevAddr && /^[가-힣A-Za-z0-9\-\s]{1,15}$/.test(s) && !__nameOK(s.replace(/\s/g, ""), true) && !__isQtyLine(s)) { addrParts.push(s); continue; } // 건물 이름 이어짐
     prevAddr = false;
   }
-  return { name, phone, address: addrParts.join(" ").replace(/\s+/g, " ").trim() };
+  let address = addrParts.join(" ").replace(/\s+/g, " ").trim();
+  // v304: "…14번지 201호 한국금속"처럼 호수 뒤에 붙은 회사·가게 이름 → 이름이 비어 있으면 받는분 이름으로
+  if (!name) { const tm = address.match(/^(.*\d+\s*호)\s+([가-힣A-Za-z][가-힣A-Za-z0-9&()]{1,14})$/); if (tm && !__isAddrLine(tm[2]) && !/(아파트|빌라|빌딩|타워|오피스텔|상가|마을|단지)$/.test(tm[2])) { name = tm[2]; address = tm[1].trim(); } }
+  return { name, phone, address };
 }
 // 문자 전체를 배송지 한 건씩으로 나누기 (빈 줄 기준, 한 덩어리에 전화번호가 둘 이상이면 null → 옛 방식 사용)
 function smartSplitRecipients(text) {
   const PHONE_G = /01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}/g;
-  const raw = String(text || "").replace(/\r\n?/g, "\n");
+  const raw = String(text || "").replace(/\r\n?/g, "\n").replace(/^[ \t]*(?:\d{1,2}[.)]|[①-⑳]|[-•·*▶►])[ \t]*(?=[가-힣0-9])/gm, ""); // v304: "1. 김영수 …" 번호·글머리표 떼기
   if (new RegExp(SENDER_LABEL_SRC).test(raw) && (raw.match(PHONE_G) || []).length >= 2) return null;
-  const chunks = raw.split(/\n\s*\n/).map((c) => c.split("\n").map((l) => l.trim()).filter(Boolean)).filter((c) => c.length);
   const phoneCount = (c) => new Set((c.join("\n").match(PHONE_G) || []).map((p) => p.replace(/[^0-9]/g, ""))).size;
+  let chunks = raw.split(/\n\s*\n/).map((c) => c.split("\n").map((l) => l.trim()).filter(Boolean)).filter((c) => c.length);
+  // v304: 빈 줄 없이 한 줄에 한 사람씩(이름·전화·주소가 한 줄) 적은 목록 → 줄마다 한 건
+  chunks = chunks.flatMap((c) => {
+    if (phoneCount(c) <= 1) return [c];
+    const pl = c.filter((l) => PHONE_G.test(l)); PHONE_G.lastIndex = 0;
+    const selfContained = pl.every((l) => { const r = l.replace(PHONE_G, " "); PHONE_G.lastIndex = 0; return __isAddrLine(r); });
+    if (!selfContained || pl.some((l) => (l.match(PHONE_G) || []).length > 1)) return [c];
+    const out = []; let cur = null;
+    c.forEach((l) => { const hp = (l.match(PHONE_G) || []).length > 0; if (hp) { cur = [l]; out.push(cur); } else if (cur) cur.push(l); else out.push(cur = [l]); });
+    return out;
+  });
   if (chunks.some((c) => phoneCount(c) > 1)) return null;
   const total = chunks.reduce((n, c) => n + phoneCount(c), 0);
   if (total === 0) return null;
@@ -1966,37 +2032,97 @@ function parseMultipleRecipientsOld(text, products) {
 }
 // v286: '보내는분' 줄(오타 포함: 보내느분·보내눈분·보낸분·보내는이·주문자·발송인…)을 먼저 떼어내고 나머지를 받는분으로 읽기
 const SENDER_LABEL_SRC = "(?:보\\s*내\\s*[는느눈늘]\\s*(?:분|븐|뷴|사람|이)|보내시는\\s*분|보\\s*낸\\s*(?:분|사람|이)|주문\\s*하신\\s*분|주문자|발송\\s*(?:인|자)|발신\\s*인)";
-function splitLabeledSender(text) {
-  const raw = String(text || "").replace(/\r\n?/g, "\n");
-  const PHONE_G = /01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}/g;
+// v304: 라벨 아래 연락처 묶음(이름·전화·주소, 순서 상관없이 최대 5줄)을 모음. 빈 줄·다른 라벨·안내 문장이 나오면 멈춤
+const __ADDR_LINE_RE = /(서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충북|충남|전북|전남|경북|경남|제주|[가-힣]{1,4}(시|군|구)\s|[가-힣\d]+(로|길)\s*\d|[가-힣]+(읍|면|동|리)\s+[가-힣\d])/;
+function __isNameLine(L) { const t = String(L || "").replace(/(성함|이름|님)\s*[:：]?/g, "").trim(); return /^[가-힣]{2,5}$/.test(t) && (typeof __nameOK !== "function" || __nameOK(t, false)); }
+function __collectContact(lines, i, first, LBL, RECV) {
   const PHONE = /01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}/;
+  const used = [i];
+  const parts = first && first.trim() ? [first.trim()] : [];
+  let gotPhone = PHONE.test(first || ""), gotAddr = __ADDR_LINE_RE.test(first || ""), gotName = /[가-힣]{2}/.test(String(first || "").replace(PHONE, "").replace(__ADDR_LINE_RE, ""));
+  for (let j = i + 1; j < lines.length && j <= i + 6; j++) {
+    const L = lines[j];
+    if (!L.trim()) { if (parts.length) break; else continue; }
+    if (RECV.test(L) || LBL.test(L)) break;
+    const isPh = PHONE.test(L), isAd = __ADDR_LINE_RE.test(L.replace(PHONE, "")), isNm = __isNameLine(L);
+    const namePhone = isPh && /^[가-힣]{2,5}\s*[:：]?\s*01/.test(L.trim());
+    if (!(isPh || isAd || isNm)) break; // 안내 문장(예: "동생 송장 부탁드려요")에서 멈춤
+    if (isPh && gotPhone) break;
+    if (isAd && !isPh && gotAddr && !/^\d|호|층|동\s*\d/.test(L.trim())) break;
+    if (isNm && gotName && !isPh) break;
+    parts.push(L.trim()); used.push(j);
+    if (isPh) gotPhone = true; if (isAd) gotAddr = true; if (isNm || namePhone) gotName = true;
+  }
+  return { used, parts };
+}
+function __contactOf(parts) {
+  const PHONE = /01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}/;
+  const PHONE_G = /01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}/g;
+  const all = parts.join(" ");
+  const ph = all.match(PHONE);
+  let nm = "";
+  for (const p of parts) {
+    const noPh = p.replace(PHONE_G, " ");
+    if (__ADDR_LINE_RE.test(noPh) && !/^[가-힣]{2,5}\s*$/.test(noPh.trim())) continue;
+    const m = noPh.replace(/(연락처|전화번호|전화|핸드폰|휴대폰|번호|성함|이름|입니다|이에요|예요|님)\s*[:：]?/g, " ").match(/[가-힣]{2,5}/);
+    if (m) { nm = m[0]; break; }
+  }
+  const addr = parts.map((p) => p.replace(PHONE_G, " ").trim()).filter((p) => __ADDR_LINE_RE.test(p) || /^\d+\s*호|^\d+동/.test(p)).join(" ").replace(/\s+/g, " ").trim();
+  return { name: nm, phone: ph ? ph[0].replace(/[^0-9]/g, "") : "", address: addr };
+}
+function splitLabeledSender(text) {
+  // v304: 주소 뒤에 붙은 메모 "(발송인: 홍길동)"은 읽기 전에 뺌 (보내는분 표시와 헷갈리지 않게)
+  const raw = String(text || "").replace(/\r\n?/g, "\n").replace(/\(\s*(?:발송인|보내는\s*분)\s*[:：]?[^)\n]*\)/g, " ");
+  const PHONE_G = /01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}/g;
   const LBL = new RegExp(SENDER_LABEL_SRC + "\\s*(?:정보|성함|이름|명|연락처)?\\s*[:：)\\]\\-]?\\s*");
-  const RECV = /(받\s*[는느]\s*(분|사람|이)|수령인|수취인|배송지|받으시는\s*분)/;
+  const RECV = /(받\s*[는느]\s*(분|사람|이)|수령인|수취인|받으시는\s*분)/;
   const lines = raw.split("\n");
+  const finish = (sender, usedIdx, keepBefore) => {
+    // v304: 화면 사진의 대화방 제목처럼 보내는분 이름만 덩그러니 있는 줄은 받는분 쪽에서 뺌
+    const sNm = String((sender && sender.name) || "").replace(/\s/g, "");
+    const restLines = lines.filter((l, k) => !usedIdx.includes(k) && !(sNm && String(l).replace(/\s/g, "").replace(/(고객님|님)$/, "") === sNm));
+    if (keepBefore && keepBefore.idx >= 0 && keepBefore.text.trim()) restLines.splice(keepBefore.idx, 0, keepBefore.text);
+    const restText = restLines.join("\n").trim();
+    const restPhones = new Set((restText.match(PHONE_G) || []).map((x) => x.replace(/[^0-9]/g, "")));
+    // 받는 쪽에 다른 전화번호가 남아 있을 때만 떼어냄 (주문자=받는분 한 사람인 문자는 그대로)
+    if (![...restPhones].some((x) => x !== sender.phone)) return null;
+    return { sender, rest: restText };
+  };
+  // 1) '보내는 사람' 라벨 (위·아래 어디든)
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(LBL);
     if (!m) continue;
     const before = lines[i].slice(0, m.index);
-    let rest = lines[i].slice(m.index + m[0].length);
-    const used = [i];
-    let j = i + 1;
-    while ((!/[가-힣]{2}/.test(rest.replace(PHONE, "").replace(LBL, "")) || !PHONE.test(rest)) && j < lines.length && j <= i + 2) {
-      if (!lines[j].trim()) { j++; continue; }
-      if (RECV.test(lines[j]) || (!LBL.test(lines[j]) && /(시|도|구|군|로|길|동|읍|면)\s*\d/.test(lines[j]))) break;
-      rest += " " + lines[j].replace(LBL, " "); used.push(j); j++;
+    if (/\(\s*$/.test(before)) continue; // v304: 주소 메모 "(발송인: 홍길동)"은 보내는분 표시가 아님
+    const first = lines[i].slice(m.index + m[0].length);
+    const c = __collectContact(lines, i, first, LBL, RECV);
+    const ct = __contactOf(c.parts);
+    if (!ct.name && !ct.phone) continue;
+    if (!ct.address) delete ct.address;
+    const r = finish(ct, c.used, { idx: i, text: before });
+    if (r) return r;
+  }
+  // 2) v304: '받는 사람' 라벨만 있으면 → 그 묶음이 받는분, 라벨 없는 다른 연락처 묶음이 보내는분
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(RECV);
+    if (!m) continue;
+    const first = lines[i].slice(m.index + m[0].length).replace(/^\s*(정보|성함|이름|연락처)?\s*[:：)\]\-]?\s*/, "");
+    const c = __collectContact(lines, i, first, LBL, RECV);
+    const recv = __contactOf(c.parts);
+    // 남은 줄 중 첫 연락처 묶음 찾기
+    for (let k = 0; k < lines.length; k++) {
+      if (c.used.includes(k) || !lines[k].trim()) continue;
+      const L = lines[k];
+      if (!(/01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}/.test(L) || __ADDR_LINE_RE.test(L) || __isNameLine(L))) continue;
+      const c2 = __collectContact(lines, k, L, LBL, RECV);
+      const snd = __contactOf(c2.parts);
+      if (!snd.phone || snd.phone === recv.phone) break;
+      if (!snd.address) delete snd.address;
+      const r = finish(snd, c2.used, null);
+      if (r) return r;
+      break;
     }
-    const ph = rest.match(PHONE);
-    const nameSrc = rest.replace(PHONE_G, " ").replace(/(연락처|전화번호|전화|핸드폰|휴대폰|번호|성함|이름|입니다|이에요|예요|요)\s*[:：]?/g, " ");
-    const nm = (nameSrc.match(/[가-힣]{2,5}/) || [""])[0];
-    if (!nm && !ph) continue;
-    const restLines = lines.filter((_, k) => !used.includes(k));
-    if (before.trim()) restLines.splice(i, 0, before);
-    const restText = restLines.join("\n").trim();
-    const sp = ph ? ph[0].replace(/[^0-9]/g, "") : "";
-    const restPhones = new Set((restText.match(PHONE_G) || []).map((x) => x.replace(/[^0-9]/g, "")));
-    // 받는 쪽에 전화번호가 남아 있을 때만 떼어냄 (주문자=받는분 한 사람인 문자는 그대로)
-    if (![...restPhones].some((x) => x !== sp)) return null;
-    return { sender: { name: nm, phone: sp }, rest: restText };
+    break;
   }
   return null;
 }
@@ -19248,15 +19374,12 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
       }).catch((e) => fireToast("\uC0AC\uC9C4 AI \uBD84\uC11D \uC624\uB958: " + e.message)).finally(() => setOcrLoading(false));
       return;
     }
-    if (typeof Tesseract === "undefined") {
+    if (typeof Tesseract === "undefined" && !hasNativeOcr()) {
       fireToast("\uC774 \uAE30\uAE30\uC5D0\uC11C\uB294 \uC0AC\uC9C4 \uC778\uC2DD \uAE30\uB2A5\uC744 \uBD88\uB7EC\uC624\uC9C0 \uBABB\uD588\uC5B4\uC694. \uC778\uD130\uB137 \uC5F0\uACB0\uC744 \uD655\uC778\uD574\uC8FC\uC138\uC694");
       return;
     }
     setOcrLoading(true);
-    preprocessForOcr(file).then((dataUrl) => {
-      const target = dataUrl || file;
-      return Tesseract.recognize(target, "kor+eng");
-    }).then(({ data }) => {
+    runOcr(file).then((data) => {
       const text = data.text || "";
       if (!text.trim()) {
         fireToast("\uC0AC\uC9C4\uC5D0\uC11C \uAE00\uC790\uB97C \uCC3E\uC9C0 \uBABB\uD588\uC5B4\uC694. \uB354 \uBC1D\uC740 \uACF3\uC5D0\uC11C \uD3C9\uD3C9\uD558\uAC8C \uB2E4\uC2DC \uCC0D\uC5B4\uBCF4\uC138\uC694");
@@ -21942,6 +22065,7 @@ ${r.message}`).join("\n\n\u2015\u2015\u2015\n\n");
               items,
               courier: courier || "",
               createdAt: stamp,
+              ...(d.invoiceOnly ? { memo: "송장만 (우리 상품 없음)" } : {}),
             };
           }).filter((o) => o && o.recipient && (o.recipient.name || o.recipient.phone || o.recipient.address));
           const dropped = deliveries.length - newOrders.length;
@@ -23032,25 +23156,20 @@ function SenderPredictModal({ sharedText, guessed, customers, onConfirm, onClose
 // v234: 플로팅 앱이 읽은 대화방 이름 + 기존 추측을 합쳐 주문자 후보 만들기
 // v237: 문자 안에 "보내는분/주문자: 이름 전화번호"가 적혀 있으면 찾아내기
 function extractLabeledSender(text) {
-  const lines = String(text || "").split(/\n/).map((l) => l.trim());
-  const LABEL = new RegExp(SENDER_LABEL_SRC + "\\s*(?:정보|성함|이름|명)?\\s*[:：)\\]\\-]?\\s*");
-  const PHONE = /01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}/;
+  // v304: '보내는 사람' 아래 이름·주소·전화가 여러 줄이어도(순서 상관없이) 한 묶음으로 읽음
+  const lines = String(text || "").replace(/\r\n?/g, "\n").replace(/\(\s*(?:발송인|보내는\s*분)\s*[:：]?[^)\n]*\)/g, " ").split("\n");
+  const LABEL = new RegExp(SENDER_LABEL_SRC + "\\s*(?:정보|성함|이름|명|연락처)?\\s*[:：)\\]\\-]?\\s*");
+  const RECV = /(받\s*[는느]\s*(분|사람|이)|수령인|수취인|받으시는\s*분)/;
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(LABEL);
     if (!m) continue;
-    let rest = lines[i].slice(m.index + m[0].length);
-    // 이름/전화가 다음 줄에 있는 경우
-    let j = i + 1;
-    while ((!/[가-힣]{2}/.test(rest.replace(PHONE, "")) || !PHONE.test(rest)) && j < lines.length && j <= i + 2) {
-      if (!lines[j]) { j++; continue; }
-      if (/(받는\s*분|받는\s*사람|수령인|수취인|배송지|주소)/.test(lines[j])) break;
-      rest += " " + lines[j]; j++;
-    }
-    const ph = rest.match(PHONE);
-    const nameSrc = rest.replace(PHONE, " ").replace(/(연락처|전화번호|전화|핸드폰|휴대폰|번호|성함|이름)\s*[:：]?/g, " ");
-    const nm = (nameSrc.match(/[가-힣]{2,5}/) || [""])[0];
-    if (nm || ph) return { name: nm, phone: ph ? ph[0].replace(/[^0-9]/g, "") : "" };
+    if (/\(\s*$/.test(lines[i].slice(0, m.index))) continue; // 주소 메모 "(발송인: …)"
+    const c = __collectContact(lines, i, lines[i].slice(m.index + m[0].length), LABEL, RECV);
+    const ct = __contactOf(c.parts);
+    if (ct.name || ct.phone) return { name: ct.name, phone: ct.phone };
   }
+  // v304: '받는 사람' 라벨만 있는 문자 → 라벨 없는 다른 연락처가 보내는분
+  try { const sp = splitLabeledSender(text); if (sp && sp.sender && (sp.sender.name || sp.sender.phone)) return { name: sp.sender.name || "", phone: sp.sender.phone || "" }; } catch (e) {}
   return null;
 }
 // v240: 화면에서 읽은 대화방 이름 정리 — 앞쪽 한글 이름만 남기기 ("조숙희고객님v2그라오행:" → "조숙희고객")
@@ -23311,7 +23430,8 @@ function MultiRegModal({ modal, customers, products, couriers, vendors, onClose,
     setConfirmOpen(true);
   }
   function finalSubmit() {
-    onSubmit({ sender, courier, deliveries });
+    const invoiceOnlyText = /송장/.test(String((modal && modal.rawText) || ""));
+    onSubmit({ sender, courier, deliveries: deliveries.map((d) => (invoiceOnlyText && !Object.values(d.cart || {}).some((q) => q > 0)) ? Object.assign({}, d, { invoiceOnly: true }) : d) });
     onClose();
   }
   const cartSummary = (cart) => {
@@ -23499,8 +23619,10 @@ function MultiRegModal({ modal, customers, products, couriers, vendors, onClose,
         });
         const sub = items.reduce((a, b) => a + b.sub, 0);
         const warn = [];
-        if (!d.name) warn.push("이름"); if (!d.phone) warn.push("연락처"); if (!d.address) warn.push("주소"); if (!items.length) warn.push("상품");
-        return { d, items, sub, warn };
+        // v304: 상품 없이 '송장 부탁' 문자 → 송장만 (상품 빠짐 경고 대신 표시)
+        const invoiceOnly = !items.length && /송장/.test(String((modal && modal.rawText) || ""));
+        if (!d.name) warn.push("이름"); if (!d.phone) warn.push("연락처"); if (!d.address) warn.push("주소"); if (!items.length && !invoiceOnly) warn.push("상품");
+        return { d, items, sub, warn, invoiceOnly };
       });
       const warnCount = rows.filter((r) => r.warn.length).length;
       const senderWarn = !sender.name || !sender.phone;
@@ -23520,7 +23642,7 @@ function MultiRegModal({ modal, customers, products, couriers, vendors, onClose,
             ),
             /* @__PURE__ */ React.createElement("div", { style: { fontWeight: 700 } }, (r.d.name || "-") + "  " + (fmtPhoneKo(r.d.phone) || "-")),
             /* @__PURE__ */ React.createElement("div", { style: { color: "#5F5E5A", marginTop: 2 } }, r.d.address || "-"),
-            /* @__PURE__ */ React.createElement("div", { style: { marginTop: 6, color: "#1B6B3A", fontWeight: 700 } }, r.items.length ? r.items.map((x) => x.label).join(", ") : ""),
+            /* @__PURE__ */ React.createElement("div", { style: { marginTop: 6, color: "#1B6B3A", fontWeight: 700 } }, r.items.length ? r.items.map((x) => x.label).join(", ") : (r.invoiceOnly ? "📦 송장만 (우리 상품 없음)" : "")),
             r.warn.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 6, color: "#B7791F", fontWeight: 700, fontSize: 12 } }, "\u26A0\uFE0F 빠진 항목: " + r.warn.join(", "))
           )),
           /* @__PURE__ */ React.createElement("div", { style: { background: "#1B2430", color: "#fff", borderRadius: 12, padding: "12px 14px", display: "flex", justifyContent: "space-between", fontSize: 14, fontWeight: 800 } },
@@ -24243,9 +24365,9 @@ function VendorsTab({ onMoveToCustomer, vendors, orders, addVendor, addVendorsMu
         canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
         const dataUrl = canvas.toDataURL("image/jpeg", 0.8);
         setForm((prev) => __spreadProps(__spreadValues({}, prev), { bizLicense: dataUrl }));
-        if (typeof Tesseract !== "undefined") {
+        if (typeof Tesseract !== "undefined" || hasNativeOcr()) {
           setLicenseOcrLoading(true);
-          preprocessForOcr(file).then((ocrImg) => Tesseract.recognize(ocrImg || dataUrl, "kor+eng")).then(({ data }) => {
+          runOcr(file).then((data) => {
             const text = data.text || "";
             const multi = parseMultiSite(text);
             if (multi.sites.length >= 2) {
