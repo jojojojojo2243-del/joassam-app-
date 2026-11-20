@@ -54,7 +54,7 @@ var __spreadValues = (a, b) => {
 var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
 const { useState, useMemo, useRef, useEffect } = React;
 const IS_TEST = typeof window !== "undefined" && /test/i.test(window.location.hostname + window.location.pathname);
-const APP_VERSION = 304;
+const APP_VERSION = 305;
 const SAFE_MIN_VERSION = 149;
 const DATA_DOC = IS_TEST ? "test_main" : "main";
 const RECORD_CHUNK_SIZE = 400;
@@ -7754,7 +7754,10 @@ let _puterBadUntil = 0;
 function puterAvailable() {
   try {
     if (Date.now() < _puterBadUntil) return false;
-    return typeof puter !== "undefined" && puter && puter.ai && typeof puter.ai.chat === "function";
+    if (!(typeof puter !== "undefined" && puter && puter.ai && typeof puter.ai.chat === "function")) return false;
+    // v305: Puter에 로그인 안 된 폰에서 부르면 영어 'Continue' 창이 뜸 → 이미 로그인된 경우에만 사용 (아니면 Gemini·기본 답으로)
+    if (!(puter.auth && typeof puter.auth.isSignedIn === "function" && puter.auth.isSignedIn())) return false;
+    return true;
   } catch (e) {
     return false;
   }
@@ -8319,6 +8322,16 @@ var VO2 = (function () {
       c.vendors.push(v);
       v.aliases.forEach(function (a) { if (c.aliases.indexOf(a) < 0) c.aliases.push(a); });
     });
+    // v305: 지점이 여럿인 업체(대솔) 이름이 다른 업체 이름 안에 들어 있으면("금대솔 정육점 생고기 조치원점") 그 지점도 같은 업체의 지점으로 고를 수 있게
+    Object.keys(companies).forEach(function (k) {
+      var C = companies[k];
+      if (!k || k.length < 2 || C.vendors.filter(function (v) { return v.branch; }).length < 2) return;
+      vendors.forEach(function (v) {
+        if (!v.branch || v.companyNS === k || v.companyNS.indexOf(k) < 0) return;
+        if (C.vendors.indexOf(v) >= 0 || C.vendors.some(function (u) { return u.branchNS === v.branchNS; })) return;
+        C.vendors.push(v);
+      });
+    });
     Object.keys(learned).forEach(function (from) {
       var to = ns(learned[from]);
       if (companies[to] && companies[to].aliases.indexOf(ns(from)) < 0) companies[to].aliases.push(ns(from));
@@ -8844,6 +8857,25 @@ var VO2 = (function () {
       if (pr === "cancel-pending") st.ctx.pending = null;
     }
 
+    // v305: "배송 메모 …"로 시작하면 뒤의 말은 상품 이름이 섞여 있어도 전부 배송 메모 (상품으로 넣거나 빼지 않음)
+    if (st.status !== "confirmed" && st.status !== "cancelled") {
+      var memoCmd = String(raw || "").match(/^\s*(?:배송\s*메모|배송\s*메시지|배송\s*요청\s*사항|요청\s*사항|메모)\s*(?:는|에|로|를|란에|란|칸에)?\s*[:：,]?\s*([\s\S]*)$/);
+      if (memoCmd) {
+        var mbody = memoCmd[1].replace(/\s*(?:이?라고)?\s*(?:넣어\s*줘|넣어줘|넣어|적어\s*줘|적어줘|적어|써\s*줘|써줘|남겨\s*줘|남겨줘|해\s*줘|해줘|부탁해|부탁해요)?\s*[.!?。~]*$/, "").trim();
+        if (/^(지워|빼|삭제|없애)/.test(mbody.replace(/\s/g, "")) && mbody.replace(/\s/g, "").length <= 6) {
+          var bmc = st.shipping.memo; st.shipping.memo = ""; logChange("memo", bmc, ""); R.changes.push("배송 메모를 지웠습니다");
+        } else if (mbody.replace(/\s/g, "").length >= 2) {
+          var bmm = st.shipping.memo;
+          st.shipping.memo = bmm ? bmm + " / " + mbody : mbody;
+          logChange("memo", bmm, st.shipping.memo);
+          R.changes.push("배송 메모에 '" + mbody + "'을 넣었습니다");
+        } else {
+          queueAsk(st, R, { type: "memo" }, "배송 메모에 무엇을 적을까요?");
+        }
+        if (st.status === "confirming") st.status = "collecting";
+        return finish(st, res, R, idx, raw);
+      }
+    }
     // 1-1) 불평·질문("왜 ~가 나와?")은 주문 내용으로 처리하지 않음
     if (/(왜|어째서|뭐야|뭔데|이상해|이상하|나오는\s*거|나오냐|나와\?)/.test(norm) && !RX.del.test(norm)) {
       if (st.ctx.pending) { st.ctx.pending = null; st.ctx.queue = []; }
@@ -9398,6 +9430,21 @@ var VO2 = (function () {
       if (no) { st.ctx.pending = null; R.notes.push("알겠습니다."); return "handled"; }
       return "pass";
     }
+    if (p.type === "memo") {
+      // v305: "배송 메모에 무엇을 적을까요?" 다음 말은 상품 이름이 섞여 있어도 전부 메모 (예: "카이피라, 홍산 배추, 뉴그린 빼고")
+      if (no || /^(없어|없어요|없음|안적어|됐어|필요없)/.test(t)) { st.ctx.pending = null; R.notes.push("배송 메모는 비워 둘게요."); return "handled"; }
+      if (/^(그대로|이대로|주문해|주문해줘|확정|취소|그만)/.test(t) && t.length <= 8) { st.ctx.pending = null; return "pass"; }
+      var mb = String(raw || "").replace(/^\s*(?:배송\s*메모|배송\s*메시지|메모)\s*(?:는|에|로|를|란에|칸에)?\s*[:：,]?\s*/, "").replace(/\s*(?:이?라고)?\s*(?:넣어\s*줘|넣어줘|넣어|적어\s*줘|적어줘|적어|써\s*줘|써줘|남겨\s*줘|남겨줘|해\s*줘|해줘|부탁해|부탁해요)?\s*[.!?。~]*$/, "").trim();
+      if (mb.length >= 1) {
+        st.ctx.pending = null;
+        var mb0 = st.shipping.memo;
+        st.shipping.memo = mb0 ? mb0 + " / " + mb : mb;
+        logChange("memo", mb0, st.shipping.memo);
+        R.changes.push("배송 메모에 '" + mb + "'을 넣었습니다");
+        return "handled";
+      }
+      return "pass";
+    }
     if (p.type === "address") {
       if (no) { st.ctx.pending = null; R.notes.push("주소는 그대로 둘게요."); return "handled"; }
       var addr = raw.replace(/(주소는|주소|배송지는|배송지|로\s*바꿔.*|으로\s*바꿔.*|로\s*해.*|으로\s*해.*|이야|예요|입니다)$/g, "").replace(/^(주소는|주소|배송지는|배송지)\s*/, "").trim();
@@ -9585,6 +9632,18 @@ var VO2 = (function () {
       if (!others.length || ns(cos[0].company.name) === pn || cos[0].company.vendors.some(function (v) { return ns(v.name) === pn; })) return null;
     }
     if (cos.length && cos[0].score >= 0.98 && cb.branch && (cos[0].company.vendors.length > 1 || cos[0].company.vendors.some(function (v) { return v.branchNS === ns(cb.branch); }))) return null; // 업체는 확실 → 기존 지점 질문
+    // v305: "대솔 조치원"처럼 '점' 없이 말한 지점 이름 → 그 업체의 지점 중 이름이 같은 곳 (금대솔 정육점 생고기 조치원점)
+    if (toks.length >= 2) {
+      var coK = ns(toks[0]), brW = ns(toks.slice(1).join("")).replace(/점$/, "");
+      var coX = idx.companies[coK];
+      if (coX && brW.length >= 2) {
+        var bv = coX.vendors.filter(function (v) { return v.branch && v.branchNS.replace(/점$/, "") === brW; });
+        if (bv.length === 1) {
+          var ent = listSearch(bv[0].name, idx, { min: 0.5, all: true }).find(function (x) { return x.id === bv[0].id; });
+          if (ent) { selectEntry(st, ent, R, logChange); return { rest: tail }; }
+        }
+      }
+    }
     var pe = findPersons(phrase, idx, { fuzzy: false });
     if (pe.length === 1 && pe[0].exact && ns(pe[0].surface) === pn) return null;
     var cands = listSearch(phrase, idx);
@@ -9862,7 +9921,7 @@ var VO2 = (function () {
         logChange("memo", b3, st.shipping.memo);
         R.changes.push("배송 메모에 '" + memo + "'을 넣었습니다");
       } else {
-        R.asks.push("배송 메모에 무엇을 적을까요?");
+        queueAsk(st, R, { type: "memo" }, "배송 메모에 무엇을 적을까요?"); // v305: 다음 말은 그대로 메모로
       }
     }
     if (/보내는\s*(분|사람)\s*(표시|메모)?\s*(빼|지워|하지\s*마|안\s*해)/.test(c)) {
