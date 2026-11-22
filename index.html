@@ -54,7 +54,7 @@ var __spreadValues = (a, b) => {
 var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
 const { useState, useMemo, useRef, useEffect } = React;
 const IS_TEST = typeof window !== "undefined" && /test/i.test(window.location.hostname + window.location.pathname);
-const APP_VERSION = 305;
+const APP_VERSION = 306;
 const SAFE_MIN_VERSION = 149;
 const DATA_DOC = IS_TEST ? "test_main" : "main";
 const RECORD_CHUNK_SIZE = 400;
@@ -869,6 +869,33 @@ function credUnpack() {
   } catch (e) { return null; }
 }
 function credClear() { try { localStorage.removeItem(CRED_KEY); } catch (e) {} }
+// v306: 지난번 받은 고객·주문을 이 폰(앱 보관함)에 보관 → 앱을 열면 바로 보여 주고, 최신 자료는 뒤에서 받음
+const LOCAL_CACHE_DB = "joassam_local_cache";
+function __cacheDb() {
+  return new Promise((resolve) => {
+    try {
+      if (typeof indexedDB === "undefined") return resolve(null);
+      const rq = indexedDB.open(LOCAL_CACHE_DB, 1);
+      rq.onupgradeneeded = () => { try { rq.result.createObjectStore("kv"); } catch (e) {} };
+      rq.onsuccess = () => resolve(rq.result);
+      rq.onerror = () => resolve(null);
+      rq.onblocked = () => resolve(null);
+      setTimeout(() => resolve(null), 4000);
+    } catch (e) { resolve(null); }
+  });
+}
+async function localCacheGet(key) {
+  const db = await __cacheDb(); if (!db) return null;
+  return new Promise((resolve) => { try { const rq = db.transaction("kv", "readonly").objectStore("kv").get(key); rq.onsuccess = () => resolve(rq.result || null); rq.onerror = () => resolve(null); } catch (e) { resolve(null); } });
+}
+async function localCachePut(key, val) {
+  const db = await __cacheDb(); if (!db) return false;
+  return new Promise((resolve) => { try { const tx = db.transaction("kv", "readwrite"); tx.objectStore("kv").put(val, key); tx.oncomplete = () => resolve(true); tx.onerror = () => resolve(false); tx.onabort = () => resolve(false); } catch (e) { resolve(false); } });
+}
+async function localCacheClear() {
+  const db = await __cacheDb(); if (!db) return false;
+  return new Promise((resolve) => { try { const tx = db.transaction("kv", "readwrite"); tx.objectStore("kv").clear(); tx.oncomplete = () => resolve(true); tx.onerror = () => resolve(false); } catch (e) { resolve(false); } });
+}
 const ACCOUNTS_KEY = "gagyejangbu_accounts_local";
 const hasSharedStorage = typeof window !== "undefined" && !!window.storage;
 function loadStoredData() {
@@ -15651,6 +15678,7 @@ function App() {
     } catch (e) {
     }
     credClear(); // v303: 직접 로그아웃하면 이 기기의 자동 로그인 기억도 지움
+    try { localCacheClear(); } catch (e) {} // v306: 로그아웃하면 폰에 보관한 고객·주문도 지움
     setLoggedIn(false);
     // v300: 통합 앱이면 앱(배송 알림) 로그인도 함께 끝냄
     try { if (window.JoassamApp && typeof window.JoassamApp.clearAuth === "function") window.JoassamApp.clearAuth(); } catch (e) {}
@@ -15852,6 +15880,8 @@ function App() {
   const mainHandlerRef = useRef(null); // v302: 실시간 연결이 막혔을 때 직접 받아 온 메인 자료를 같은 방식으로 처리
   const srvSnapRef = useRef(0); // v302: 실시간 연결로 서버 자료를 받은 횟수
   const [loadInfo, setLoadInfo] = useState({ active: false, done: 0, total: 0 }); // v302: 불러오는 중 표시
+  const cacheModeRef = useRef(false); // v306: 지금 화면이 폰에 보관한 지난 자료인지 (서버 최신 자료 받기 전)
+  const [cacheShown, setCacheShown] = useState(false);
   const manifestRef = useRef({ o: 0, c: 0 }); // v301: 서버에 적힌 묶음 수 (불러온 뒤 비어 있는지 확인용)
   const liveCountRef = useRef({ o: 0, c: 0 });
   liveCountRef.current = { o: orders.length, c: customers.length };
@@ -15934,10 +15964,11 @@ function App() {
       const prevGoodIds = new Set(prevGoodArr.map((o) => o && o.id));
       const remoteIds = new Set(list.map((o) => o && o.id));
       const busyO = !!(pendingSaveDataRef.current || saveTimerRef.current || savingRef.current);
+      const inCacheO = !!cacheModeRef.current; // v306: 화면 갱신 전에 미리 읽어 둠
       setOrders((prev) => {
         let listX = list;
         // v231: 저장 전인 내 수정(상태·송장번호 등)이 있으면 그 주문은 내 것 유지
-        if (busyO && prevGoodArr.length) {
+        if ((busyO || inCacheO) && prevGoodArr.length) { // v306: 보관 자료를 보는 동안 고친 것도 지킴
           const bRef = {}; prevGoodArr.forEach((b) => { if (b && b.id) bRef[b.id] = b; });
           const myEdit = {}; (prev || []).forEach((o) => { if (o && o.id && bRef[o.id] && o !== bRef[o.id] && stableStr(o) !== stableStr(bRef[o.id])) myEdit[o.id] = o; });
           const ek = Object.keys(myEdit);
@@ -15974,7 +16005,7 @@ function App() {
     // v241: 저장 전인 내 고객 추가·수정·삭제가 다른 기기 저장 때문에 사라지지 않게 보호 (주문은 남고 고객만 없어지던 문제)
     const busyC = !!(pendingSaveDataRef.current || saveTimerRef.current || savingRef.current);
     const prevGoodC = ((lastGoodDataRef.current || {}).customers || []);
-    if (firebaseReady && (busyC || prevGoodC.length === 0)) {
+    if (firebaseReady && (busyC || prevGoodC.length === 0 || cacheModeRef.current)) {
       const remoteIdsC = new Set(list.map((c) => c && c.id));
       const goodRef = {}; prevGoodC.forEach((c) => { if (c && c.id) goodRef[c.id] = c; });
       setCustomers((prev) => {
@@ -16158,6 +16189,7 @@ function App() {
                   appliedDataSigRef.current = sig;
                   fbFirstLoadRef.current = true;
                   try { setLoadInfo({ active: false, done: 0, total: 0 }); chunkCacheRef.current = { sig: null, map: {} }; } catch (e) {}
+                  if (cacheModeRef.current) { cacheModeRef.current = false; try { setCacheShown(false); logDiag("cache_replaced", { o: allOrders.length, c: res[1] ? res[1].length : null }); } catch (e) {} }
                 }).catch((err) => {
                   loadedDataSigRef.current = null;
                   loadFailedRef.current = true;
@@ -16260,8 +16292,10 @@ function App() {
       if (unsubAuth) unsubAuth();
     };
   }, [reloadTick]);
+  // v306: 폰에 보관한 지난 자료가 화면에 있으면 공유·주문서를 서버 자료 기다리지 않고 바로
+  const shareReady = dataLoaded || cacheShown;
   useEffect(() => {
-    if (!dataLoaded) return;
+    if (!shareReady) return;
     try {
       const params = new URLSearchParams(window.location.search);
       const shared = (params.get("text") || params.get("title") || "").trim();
@@ -16271,7 +16305,7 @@ function App() {
         // v242: 앱이 막 켜졌을 때는 고객 목록이 아직 안 불러와졌을 수 있음 → 다 불러온 뒤에 주문자를 찾음 (최대 8초)
         let tries = 0;
         const go = () => {
-          const loaded = !firebaseReady || fbFirstLoadRef.current;
+          const loaded = !firebaseReady || fbFirstLoadRef.current || cacheModeRef.current;
           if (!loaded && tries++ < 27) { setTimeout(go, 300); return; }
           const custNow = (latestDataRef.current && latestDataRef.current.customers) || customers;
           const guessed = buildSenderGuess(sName, shared, custNow, sPhone);
@@ -16289,7 +16323,7 @@ function App() {
         const sName = (d && d.sender) || "", sPhone = (d && d.senderPhone) || "", fromOcr = !!(d && d.fromOcr);
         let tries = 0;
         const go = () => {
-          const loaded = !firebaseReady || fbFirstLoadRef.current;
+          const loaded = !firebaseReady || fbFirstLoadRef.current || cacheModeRef.current;
           if (!loaded && tries++ < 27) { setTimeout(go, 300); return; }
           const custNow = (latestDataRef.current && latestDataRef.current.customers) || customers;
           const guessed = buildSenderGuess(sName, text, custNow, sPhone);
@@ -16311,7 +16345,49 @@ function App() {
     };
     window.addEventListener("fab-shared", onFabShared);
     return () => { window.removeEventListener("fab-shared", onFabShared); try { delete window.__joassamShared; } catch (e) {} };
-  }, [dataLoaded]);
+  }, [shareReady]);
+  // v306: 앱을 열면 폰에 보관한 지난 고객·주문을 바로 보여 줌 (서버 최신 자료는 뒤에서 받아 그대로 바꿔 끼움)
+  useEffect(() => {
+    if (!firebaseReady || !loggedIn) return;
+    let alive = true;
+    const t0 = Date.now();
+    localCacheGet("data_" + DATA_DOC).then((c) => {
+      if (!alive || !c || c.v !== 1) return;
+      if (fbFirstLoadRef.current) return; // 서버 자료가 이미 왔으면 필요 없음
+      const co = Array.isArray(c.orders) ? c.orders : [], cc = Array.isArray(c.customers) ? c.customers : [];
+      if (!co.length && !cc.length) return;
+      // 화면이 이미 비어 있지 않으면(먼저 입력한 주문 등) 건드리지 않음
+      const lv = liveCountRef.current || {};
+      if (lv.o > 1 || lv.c > 0) return;
+      cacheModeRef.current = true;
+      try {
+        if (co.length) { applyOrdersArray(co); prevOrderCountRef.current = null; }
+        if (cc.length) applyCustomersArray(cc);
+        if (Array.isArray(c.vendors) && c.vendors.length && !(vendors || []).length) applyVendorsArray(c.vendors);
+        if (Array.isArray(c.products) && c.products.length && !(products || []).length) applyProductsArray(c.products);
+      } catch (e) {}
+      setCacheShown(true);
+      try { logDiag("cache_shown", { o: co.length, c: cc.length, ageMin: Math.round((Date.now() - (c.savedAt || 0)) / 60000), ms: Date.now() - t0 }); } catch (e) {}
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [loggedIn]);
+  // v306: 서버 자료를 받은 뒤 바뀔 때마다(15초 모아서) 폰 보관함에 최신 자료 저장
+  const cacheSaveTimerRef = useRef(null);
+  useEffect(() => {
+    if (!firebaseReady || !loggedIn || !fbFirstLoadRef.current || cacheModeRef.current) return;
+    if (!(orders || []).length && !(customers || []).length) return;
+    if (cacheSaveTimerRef.current) clearTimeout(cacheSaveTimerRef.current);
+    cacheSaveTimerRef.current = setTimeout(() => {
+      cacheSaveTimerRef.current = null;
+      try {
+        const o = orders || [], c = customers || [];
+        if (!o.length && !c.length) return;
+        if (cacheModeRef.current || !fbFirstLoadRef.current) return;
+        localCachePut("data_" + DATA_DOC, { v: 1, savedAt: Date.now(), orders: o, customers: c, vendors: vendors || [], products: products || [] });
+      } catch (e) {}
+    }, 15000);
+  }, [orders, customers, loggedIn]);
+  useEffect(() => () => { if (cacheSaveTimerRef.current) clearTimeout(cacheSaveTimerRef.current); }, []);
   // v301/v302: 불러오기 감시 — 첫 불러오기가 실패했거나 오래 아무 진행이 없으면, 화면 복귀·인터넷 연결·15초마다 다시 불러옴
   //  v302: 인터넷이 느려 오래 걸리는 것은 '멈춤'이 아님 → 묶음이 계속 도착하는 동안은 끊지 않음 (11/9 밤 끝없이 다시 시작하며 0건이던 문제)
   //  v302: 실시간 연결이 막혀 서버 자료가 안 오면 메인 자료를 직접 받아 와서 불러옴
@@ -21932,7 +22008,7 @@ ${r.message}`).join("\n\n\u2015\u2015\u2015\n\n");
           blocked_customers_dropped_by_half: "🚨 고객 절반 이상 감소 차단", blocked_orders_dropped_by_half: "🚨 주문 절반 이상 감소 차단", blocked_products_dropped_by_half: "🚨 상품 절반 이상 감소 차단", blocked_vendors_dropped_by_half: "🚨 업체 절반 이상 감소 차단",
           stale_version_detected: "⚠️ 옛 버전 화면 감지 (저장 차단)", outdated_client_blocked: "⚠️ 옛 버전이라 저장 막음",
           save_failed: "❌ 저장 실패", save_alert_error: "❌ 저장 최종 실패 알림", stale_save_dropped: "↩️ 오래된 저장 취소 (더 새 저장으로 대체)",
-          load_failed: "⚠️ 불러오기 실패 (자동 재시도)", load_watchdog_retry: "🔄 멈춘 불러오기 다시 시작", secure_login: "🔐 보안 로그인", auth_lost: "🔓 로그인이 풀림 → 자동 다시 로그인", auto_relogin_ok: "🔐 자동 다시 로그인 완료", auto_relogin_failed: "⚠️ 자동 다시 로그인 실패 (직접 로그인 필요)", load_direct_failed: "⚠️ 서버에서 직접 받기 실패", load_empty_retry: "🔄 불러왔는데 비어 있어 다시 불러옴", empty_load_rejected: "⚠️ 비어 보이는 데이터 거부 (다시 불러옴)", preflight_failed: "⚠️ 저장 전 서버 확인 실패",
+          load_failed: "⚠️ 불러오기 실패 (자동 재시도)", load_watchdog_retry: "🔄 멈춘 불러오기 다시 시작", cache_shown: "📱 폰에 보관한 자료로 먼저 보여줌", cache_replaced: "✅ 서버 최신 자료로 바꿈", secure_login: "🔐 보안 로그인", auth_lost: "🔓 로그인이 풀림 → 자동 다시 로그인", auto_relogin_ok: "🔐 자동 다시 로그인 완료", auto_relogin_failed: "⚠️ 자동 다시 로그인 실패 (직접 로그인 필요)", load_direct_failed: "⚠️ 서버에서 직접 받기 실패", load_empty_retry: "🔄 불러왔는데 비어 있어 다시 불러옴", empty_load_rejected: "⚠️ 비어 보이는 데이터 거부 (다시 불러옴)", preflight_failed: "⚠️ 저장 전 서버 확인 실패",
           quota_exceeded_wait: "⏳ 서버 하루 한도 초과 (대기)", save_conflict_retry: "🔁 다른 기기와 동시 저장 → 다시 맞춤",
           chunks_settled_after_retry: "✅ 묶음 맞춰짐 (다시 읽은 뒤)", chunks_mismatch_gave_up: "⚠️ 묶음이 계속 안 맞음",
           restored_unsynced_orders: "♻️ 저장 못 한 주문 복원", restored_recent_orders: "♻️ 빠진 최근 주문 복원", dropped_tombstoned_orders: "🗑️ 지운 주문 다시 안 나오게 거름",
@@ -22139,7 +22215,7 @@ ${r.message}`).join("\n\n\u2015\u2015\u2015\n\n");
         }
       }
     ),
-    loadInfo.active && /* @__PURE__ */ React.createElement("div", { style: { position: "fixed", top: "calc(env(safe-area-inset-top, 0px) + 74px)", left: "50%", transform: "translateX(-50%)", zIndex: 9000, background: "#1f5132", color: "#fff", padding: "8px 14px", borderRadius: 18, fontSize: 13, fontWeight: 700, boxShadow: "0 2px 10px rgba(0,0,0,.25)", maxWidth: "92vw", whiteSpace: "nowrap", textAlign: "center", lineHeight: 1.4, pointerEvents: "none" } }, "📥 불러오는 중" + (loadInfo.total ? ` ${Math.min(loadInfo.done, loadInfo.total)}/${loadInfo.total}` : "") + " · 자료는 그대로 있어요"),
+    loadInfo.active && /* @__PURE__ */ React.createElement("div", { style: { position: "fixed", top: "calc(env(safe-area-inset-top, 0px) + 74px)", left: "50%", transform: "translateX(-50%)", zIndex: 9000, background: "#1f5132", color: "#fff", padding: "8px 14px", borderRadius: 18, fontSize: 13, fontWeight: 700, boxShadow: "0 2px 10px rgba(0,0,0,.25)", maxWidth: "92vw", whiteSpace: "nowrap", textAlign: "center", lineHeight: 1.4, pointerEvents: "none" } }, (cacheShown ? "📥 최신 자료 받는 중" : "📥 불러오는 중") + (loadInfo.total ? ` ${Math.min(loadInfo.done, loadInfo.total)}/${loadInfo.total}` : "") + (cacheShown ? " · 지난 자료로 먼저 보여요" : " · 자료는 그대로 있어요")),
     sideMenuOpen && /* @__PURE__ */ React.createElement(
       SideMenuDrawer,
       {
