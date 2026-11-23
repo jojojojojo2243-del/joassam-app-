@@ -54,7 +54,7 @@ var __spreadValues = (a, b) => {
 var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
 const { useState, useMemo, useRef, useEffect } = React;
 const IS_TEST = typeof window !== "undefined" && /test/i.test(window.location.hostname + window.location.pathname);
-const APP_VERSION = 306;
+const APP_VERSION = 307;
 const SAFE_MIN_VERSION = 149;
 const DATA_DOC = IS_TEST ? "test_main" : "main";
 const RECORD_CHUNK_SIZE = 400;
@@ -809,6 +809,109 @@ function secureEmailOf(id) {
   return "u" + h + "@joassam.app";
 }
 function securePwOf(id, pw) { return "jsm#" + String(pw || "").trim() + "#" + String(id || "").trim(); }
+// v307 보안: 예전 방식(서버 로그인 전) 비밀번호도 글자 그대로 저장하지 않고, 되돌릴 수 없는 해시(SHA-256)로만 저장
+const PW_HASH_TAG = "s256$";
+async function pwHashOf(id, pw) {
+  try {
+    if (!(window.crypto && crypto.subtle)) return "";
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("joassam-pw|" + String(id || "").trim() + "|" + String(pw || "").trim()));
+    return PW_HASH_TAG + Array.from(new Uint8Array(buf)).map((x) => x.toString(16).padStart(2, "0")).join("");
+  } catch (e) { return ""; }
+}
+function hasLegacyPw(entry) { return !!(entry && (entry.password || entry.passwordHash)); }
+async function pwMatches(entry, id, pw) {
+  if (!entry) return false;
+  if (entry.passwordHash) return entry.passwordHash === await pwHashOf(id, pw);
+  if (entry.password) return entry.password === String(pw || "").trim();
+  return false;
+}
+// 저장 전에 글자 그대로의 비밀번호를 해시로 바꿈 (바꿀 게 없으면 같은 객체 그대로)
+async function hashAccountPasswords(list) {
+  const ids = Object.keys(list || {}).filter((k) => list[k] && list[k].password);
+  if (!ids.length) return list;
+  const out = Object.assign({}, list);
+  for (const k of ids) {
+    const h = await pwHashOf(k, list[k].password);
+    if (!h) return list; // 해시를 못 만드는 아주 옛 브라우저 — 로그인이 막히지 않게 그대로 둠
+    out[k] = Object.assign({}, list[k], { passwordHash: h });
+    delete out[k].password;
+  }
+  return out;
+}
+// v307 보안: 비밀번호를 5번 틀리면 그 아이디는 이 기기에서 10분 동안 로그인 잠금 (서버 쪽도 Firebase가 자체적으로 막음)
+const LOGIN_FAIL_KEY = "joassam_login_fail";
+const LOGIN_FAIL_MAX = 5;
+const LOGIN_LOCK_MS = 10 * 60 * 1000;
+function _loginFails() { try { return JSON.parse(localStorage.getItem(LOGIN_FAIL_KEY) || "{}") || {}; } catch (e) { return {}; } }
+function loginLockLeftMs(id) {
+  const r = _loginFails()[String(id || "").trim()];
+  if (!r || !r.until) return 0;
+  return Math.max(0, r.until - Date.now());
+}
+function loginFailed(id) {
+  try {
+    const k = String(id || "").trim(), all = _loginFails(), r = all[k] || { n: 0 };
+    if (r.until && r.until <= Date.now()) { r.n = 0; delete r.until; }
+    r.n = (r.n || 0) + 1;
+    if (r.n >= LOGIN_FAIL_MAX) { r.until = Date.now() + LOGIN_LOCK_MS; r.n = 0; }
+    all[k] = r;
+    localStorage.setItem(LOGIN_FAIL_KEY, JSON.stringify(all));
+    return r.until ? 0 : LOGIN_FAIL_MAX - r.n;
+  } catch (e) { return LOGIN_FAIL_MAX; }
+}
+function loginSucceeded(id) {
+  try { const all = _loginFails(); delete all[String(id || "").trim()]; localStorage.setItem(LOGIN_FAIL_KEY, JSON.stringify(all)); } catch (e) {}
+}
+function loginLockMsg(ms) { return `비밀번호를 ${LOGIN_FAIL_MAX}번 틀려서 잠겼어요. ${Math.ceil(ms / 60000)}분 뒤에 다시 해 주세요`; }
+function wrongPwMsg(id) {
+  const left = loginFailed(id);
+  return left > 0 ? `비밀번호가 일치하지 않습니다 (${left}번 더 틀리면 10분 잠금)` : loginLockMsg(LOGIN_LOCK_MS);
+}
+// v307 보안: 올리는 파일 검사 — 확장자, 크기, 파일 안쪽 머리글자(진짜 그 형식인지)
+const UPLOAD_RULES = {
+  sheet: { exts: ["xlsx", "xls", "csv"], maxMB: 20, label: "엑셀(xlsx·xls)이나 CSV" },
+  backup: { exts: ["json"], maxMB: 50, label: "백업(.json)" },
+  image: { exts: ["jpg", "jpeg", "png", "webp", "heic", "heif"], maxMB: 15, label: "사진(JPG·PNG 등)" }
+};
+function uploadProblem(file, kind) {
+  const rule = UPLOAD_RULES[kind];
+  if (!file || !rule) return "파일을 읽지 못했어요";
+  const ext = String(file.name || "").split(".").pop().toLowerCase();
+  const typeOk = kind === "image" ? (/^image\//.test(file.type || "") || rule.exts.includes(ext)) : rule.exts.includes(ext);
+  if (!typeOk) return `${rule.label} 파일만 올릴 수 있어요`;
+  if (file.size > rule.maxMB * 1024 * 1024) return `파일이 너무 커요 (${rule.maxMB}MB 이하만 가능)`;
+  if (file.size === 0) return "빈 파일이에요";
+  return "";
+}
+// 파일 앞부분 바이트로 진짜 형식인지 확인 (xlsx=ZIP "PK", xls=OLE D0CF11E0, csv/json=글자, 그림=JPG·PNG·WEBP·HEIC 표시)
+function sniffUpload(bytes, kind, name) {
+  const b = bytes || new Uint8Array(0);
+  const ext = String(name || "").split(".").pop().toLowerCase();
+  const isZip = b[0] === 0x50 && b[1] === 0x4B;
+  const isOle = b[0] === 0xD0 && b[1] === 0xCF && b[2] === 0x11 && b[3] === 0xE0;
+  const looksText = () => { for (let i = 0; i < Math.min(b.length, 512); i++) { if (b[i] === 0) return false; } return true; };
+  if (kind === "sheet") {
+    if (ext === "xlsx") return isZip;
+    if (ext === "xls") return isOle || looksText(); // 일부 쇼핑몰은 HTML/텍스트를 .xls로 내려줌
+    return !isZip && !isOle ? looksText() : true;
+  }
+  if (kind === "backup") return looksText();
+  if (kind === "image") {
+    const jpg = b[0] === 0xFF && b[1] === 0xD8;
+    const png = b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47;
+    const webp = b[0] === 0x52 && b[1] === 0x49 && b[8] === 0x57 && b[9] === 0x45;
+    const ftyp = b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70; // HEIC/HEIF
+    return jpg || png || webp || ftyp;
+  }
+  return false;
+}
+function badUploadFile(file, kind, toast, ev) {
+  const msg = uploadProblem(file, kind);
+  if (!msg) return false;
+  try { if (toast) toast(msg); else alert(msg); } catch (e) {}
+  try { if (ev && ev.target) ev.target.value = ""; } catch (e) {}
+  return true;
+}
 function isSecureUser(u) {
   if (!u || u.isAnonymous) return false;
   return !!(u.email || (u.providerData || []).some((p) => p && p.providerId === "password"));
@@ -14747,6 +14850,8 @@ function downloadWorkbook(rows, sheetName, filename, columnOrder, rowFillFn, opt
   else XLSX.writeFile(wb, String(filename).replace(/\.xlsx$/i, ".xls"), { bookType: "biff8" });
 }
 function readWorkbookFile(file, onRows, onError) {
+  const problem = uploadProblem(file, "sheet");
+  if (problem) { if (onError) onError(new Error(problem)); return; }
   const reader = new FileReader();
   reader.onerror = () => {
     if (onError) onError(reader.error);
@@ -14754,6 +14859,7 @@ function readWorkbookFile(file, onRows, onError) {
   reader.onload = (e) => {
     try {
       const data = new Uint8Array(e.target.result);
+      if (!sniffUpload(data, "sheet", file.name)) throw new Error("엑셀·CSV 파일이 아니에요 (이름만 바꾼 파일일 수 있어요)");
       const wb = XLSX.read(data, { type: "array", cellDates: true, cellNF: false, cellText: false });
       const sheetName = wb.SheetNames.find((n) => /발송처리|주문|order/i.test(n)) || wb.SheetNames[0];
       const sheet = wb.Sheets[sheetName];
@@ -15349,10 +15455,19 @@ function App() {
           const data = snap.data();
           if (data && data.list) {
             setAccounts(data.list);
-            try {
-              window.localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(data.list));
-            } catch (e) {
-            }
+            // v307 보안: 서버에 예전 방식의 글자 그대로 비밀번호가 남아 있으면 해시로 바꿔 다시 저장 (한 번만 일어남)
+            hashAccountPasswords(data.list).then((safe) => {
+              try {
+                window.localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(safe));
+              } catch (e) {
+              }
+              if (safe !== data.list) {
+                setAccounts((cur) => (cur === data.list ? safe : cur));
+                if (fbAuth && isSecureUser(fbAuth.currentUser)) {
+                  try { ref.set({ list: safe }).catch(() => {}); } catch (e) {}
+                }
+              }
+            });
           }
         }
       }, () => {
@@ -15411,7 +15526,7 @@ function App() {
           const uid = cred && cred.user && cred.user.uid;
           if (uid) {
             allowSet(uid, { id: trimmedId, role: "staff", at: Date.now() });
-            setAccounts((prev) => { const nx = __spreadProps(__spreadValues({}, prev), { [trimmedId]: __spreadProps(__spreadValues({}, prev[trimmedId] || entry), { uid, password: "", secureAt: new Date().toISOString() }) }); try { fbDb.collection("stores").doc("_accounts").set({ list: nx }).catch(() => {}); } catch (e) {} return nx; });
+            setAccounts((prev) => { const nx = __spreadProps(__spreadValues({}, prev), { [trimmedId]: __spreadProps(__spreadValues({}, prev[trimmedId] || entry), { uid, password: "", passwordHash: "", secureAt: new Date().toISOString() }) }); try { fbDb.collection("stores").doc("_accounts").set({ list: nx }).catch(() => {}); } catch (e) {} return nx; });
           }
           try { a2.signOut().catch(() => {}); } catch (e) {}
         }).catch((e) => { if (/email-already-in-use/.test(String(e && e.code))) fireToast("이미 서버에 있는 아이디예요. 그 직원이 기존 비밀번호로 로그인하면 돼요"); });
@@ -15530,17 +15645,21 @@ function App() {
   }
   function saveAccounts(next) {
     setAccounts(next);
-    try {
-      window.localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(next));
-    } catch (e) {
-    }
-    if (firebaseReady) {
+    // v307 보안: 글자 그대로의 비밀번호는 해시로 바꾼 뒤에만 이 기기·서버에 저장
+    hashAccountPasswords(next).then((safe) => {
+      if (safe !== next) setAccounts((cur) => (cur === next ? safe : cur));
       try {
-        fbDb.collection("stores").doc("_accounts").set({ list: next }).catch(() => {
-        });
+        window.localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(safe));
       } catch (e) {
       }
-    }
+      if (firebaseReady) {
+        try {
+          fbDb.collection("stores").doc("_accounts").set({ list: safe }).catch(() => {
+          });
+        } catch (e) {
+        }
+      }
+    });
   }
   function startSession(id) {
     try {
@@ -15562,6 +15681,8 @@ function App() {
     if (!trimmedId) { setLoginError("이름(아이디)을 입력해주세요"); return; }
     const existing = accounts[trimmedId];
     if (existing && existing.blocked) { setLoginError("차단된 계정이에요. 관리자(사장님)에게 문의해주세요"); return; }
+    const lockMs = loginLockLeftMs(trimmedId);
+    if (lockMs > 0) { setLoginError(loginLockMsg(lockMs)); return; }
     if (!firebaseReady || !fbAuth || typeof fbAuth.signInWithEmailAndPassword !== "function") return legacyLogin(id, password);
     if (loginBusy) return;
     setLoginBusy(true); setLoginError("");
@@ -15575,13 +15696,13 @@ function App() {
         const c = String((e && e.code) || "");
         if (/network|unavailable|operation-not-allowed|admin-restricted|internal/.test(c)) throw e;
         if (/too-many-requests/.test(c)) { setLoginError("로그인을 너무 많이 시도했어요. 잠시 후 다시 해 주세요"); return; }
-        if (existing && existing.uid) { setLoginError("비밀번호가 일치하지 않습니다"); return; }
-        if (existing && existing.password && existing.password !== pw) { setLoginError("비밀번호가 일치하지 않습니다"); return; }
+        if (existing && existing.uid) { setLoginError(wrongPwMsg(trimmedId)); return; }
+        if (hasLegacyPw(existing) && !(await pwMatches(existing, trimmedId, pw))) { setLoginError(wrongPwMsg(trimmedId)); return; }
         try {
           user = (await fbAuth.createUserWithEmailAndPassword(email, spw)).user;
           created = true;
         } catch (e2) {
-          if (/email-already-in-use/.test(String((e2 && e2.code) || ""))) { setLoginError("비밀번호가 일치하지 않습니다"); return; }
+          if (/email-already-in-use/.test(String((e2 && e2.code) || ""))) { setLoginError(wrongPwMsg(trimmedId)); return; }
           throw e2;
         }
       }
@@ -15593,12 +15714,13 @@ function App() {
         try { localStorage.setItem("joassam_secure_off", String(Date.now())); } catch (e2) {}
         return legacyLogin(id, password);
       }
-      if (/network|unavailable/.test(c) && existing && !existing.uid && (!existing.password || existing.password === pw)) return legacyLogin(id, password);
+      if (/network|unavailable/.test(c) && existing && !existing.uid && (!hasLegacyPw(existing) || await pwMatches(existing, trimmedId, pw))) return legacyLogin(id, password);
       setLoginError(/network|unavailable/.test(c) ? "인터넷 연결을 확인하고 다시 로그인해 주세요" : "로그인하지 못했어요: " + koAlertText(c).slice(0, 80));
       return;
     } finally {
       setLoginBusy(false);
     }
+    loginSucceeded(trimmedId);
     try { const pk = credPack(trimmedId, spw); if (pk) localStorage.setItem(CRED_KEY, pk); } catch (e) {}
     await afterSecureLogin(trimmedId, user, existing, created, prevUid);
   }
@@ -15628,7 +15750,7 @@ function App() {
       try { localStorage.setItem("joassam_allow_fail", String(Date.now())); } catch (e) {}
     } else { try { localStorage.removeItem("joassam_allow_fail"); } catch (e) {} }
     const isPending = !member && !knownGood;
-    const entry = Object.assign({}, existing || {}, { uid, password: "", secureAt: new Date().toISOString(), lastLoginAt: new Date().toISOString(), pending: isPending });
+    const entry = Object.assign({}, existing || {}, { uid, password: "", passwordHash: "", secureAt: new Date().toISOString(), lastLoginAt: new Date().toISOString(), pending: isPending });
     if (member || knownGood) entry.wasMember = true;
     if (allowWriteFailed) entry.allowMissing = true; else delete entry.allowMissing;
     if (!existing && !isFirst) entry.role = "staff";
@@ -15642,7 +15764,7 @@ function App() {
     // 임시 로그인으로 열려 있던 연결을 새 로그인으로 다시 열기
     if (prevUid && prevUid !== uid) setTimeout(() => { try { window.location.reload(); } catch (e) {} }, 500);
   }
-  function legacyLogin(id, password) {
+  async function legacyLogin(id, password) {
     const trimmedId = id.trim();
     if (!trimmedId) {
       setLoginError("\uC774\uB984(\uC544\uC774\uB514)\uC744 \uC785\uB825\uD574\uC8FC\uC138\uC694");
@@ -15653,18 +15775,21 @@ function App() {
       setLoginError("\uCC28\uB2E8\uB41C \uACC4\uC815\uC774\uC5D0\uC694. \uAD00\uB9AC\uC790(\uC0AC\uC7A5\uB2D8)\uC5D0\uAC8C \uBB38\uC758\uD574\uC8FC\uC138\uC694");
       return;
     }
-    if (existing && existing.password) {
-      if (password.trim() !== existing.password) {
-        setLoginError("\uBE44\uBC00\uBC88\uD638\uAC00 \uC77C\uCE58\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4");
+    const lockMs = loginLockLeftMs(trimmedId);
+    if (lockMs > 0) { setLoginError(loginLockMsg(lockMs)); return; }
+    if (hasLegacyPw(existing)) {
+      if (!(await pwMatches(existing, trimmedId, password))) {
+        setLoginError(wrongPwMsg(trimmedId));
         return;
       }
     }
+    loginSucceeded(trimmedId);
     const isNewAccount = !existing;
     const isVeryFirstAccount = isNewAccount && Object.keys(accounts).length === 0;
     const roleUpdate = isNewAccount && !isVeryFirstAccount ? { role: "staff" } : {};
     saveAccounts(__spreadProps(__spreadValues({}, accounts), {
       [trimmedId]: __spreadValues(__spreadProps(__spreadValues({}, existing || {}), {
-        password: existing ? existing.password : password.trim() || "",
+        password: existing ? existing.password || "" : password.trim() || "",
         lastLoginAt: (/* @__PURE__ */ new Date()).toISOString(),
         pending: isNewAccount && !isVeryFirstAccount ? true : !!(existing && existing.pending)
       }), roleUpdate)
@@ -18672,6 +18797,7 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
     var _a;
     const file = (_a = e.target.files) == null ? void 0 : _a[0];
     if (!file) return;
+    if (badUploadFile(file, "sheet", fireToast, e)) return;
     setBusyMessage("\uC5C5\uCCB4 \uC5D1\uC140 \uD30C\uC77C\uC744 \uC77D\uACE0 \uC788\uC5B4\uC694...");
     readWorkbookFile(file, (rows) => {
       const parsed = rows.map((r) => {
@@ -19071,6 +19197,7 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
     var _a;
     const file = (_a = e.target.files) == null ? void 0 : _a[0];
     if (!file) return;
+    if (badUploadFile(file, "sheet", fireToast, e)) return;
     setBusyMessage("\uAC70\uB798\uBA85\uC138\uC11C \uD30C\uC77C\uC744 \uC77D\uACE0 \uC788\uC5B4\uC694...");
     readWorkbookFile(file, (rows) => {
       const items = [];
@@ -19501,6 +19628,16 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
   }
   function handlePhotoCapture(file) {
     if (!file) return;
+    if (badUploadFile(file, "image", fireToast)) return;
+    // 진짜 그림 파일인지 앞부분을 읽어 확인한 뒤 분석
+    if (!file.__sniffed) {
+      file.slice(0, 16).arrayBuffer().then((ab) => {
+        if (!sniffUpload(new Uint8Array(ab), "image", file.name)) { fireToast("사진 파일이 아니에요 (이름만 바꾼 파일일 수 있어요)"); return; }
+        try { file.__sniffed = true; } catch (e) {}
+        handlePhotoCapture(file);
+      }).catch(() => fireToast("사진을 읽지 못했어요"));
+      return;
+    }
     if (geminiKey) {
       setOcrLoading(true);
       analyzePhotoWithGemini(file, products, geminiKey).then((result) => {
@@ -20441,6 +20578,7 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
     var _a;
     const file = (_a = e.target.files) == null ? void 0 : _a[0];
     if (!file) return;
+    if (badUploadFile(file, "sheet", fireToast, e)) return;
     setBusyMessage("\uC6B0\uCCB4\uAD6D \uD30C\uC77C\uC744 \uBD84\uC11D\uD558\uACE0 \uC788\uC5B4\uC694...");
     readWorkbookFile(file, (rows) => {
       const normPhone = (p) => String(p || "").replace(/[^0-9]/g, "");
@@ -20604,6 +20742,7 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
     var _a;
     const file = (_a = e.target.files) == null ? void 0 : _a[0];
     if (!file) return;
+    if (badUploadFile(file, "sheet", fireToast, e)) return;
     setBusyMessage("\uC5D1\uC140 \uD30C\uC77C\uC744 \uBD84\uC11D\uD558\uACE0 \uC788\uC5B4\uC694...");
     readWorkbookFile(file, (rows) => {
       const parsed = rows.map((r, i) => rowToBulkOrder(r, i)).filter((r) => r.recipName || r.address || r.items.length > 0);
@@ -20856,6 +20995,7 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
     var _a;
     const file = (_a = e.target.files) == null ? void 0 : _a[0];
     if (!file) return;
+    if (badUploadFile(file, "sheet", fireToast, e)) return;
     setBusyMessage("\uC1A1\uC7A5\uBC88\uD638 \uD30C\uC77C\uC744 \uC77D\uACE0 \uC788\uC5B4\uC694...");
     readWorkbookFile(file, (rows) => {
       const matches = [];
@@ -21038,6 +21178,7 @@ ${r.message}`).join("\n\n\u2015\u2015\u2015\n\n");
     var _a;
     const file = (_a = e.target.files) == null ? void 0 : _a[0];
     if (!file) return;
+    if (badUploadFile(file, "sheet", fireToast, e)) return;
     setBusyMessage("\uC0C1\uD488 \uC5D1\uC140 \uD30C\uC77C\uC744 \uC77D\uACE0 \uC788\uC5B4\uC694...");
     readWorkbookFile(file, (rows) => {
       // 업체명→vendorId 매핑 (vendors DB에서)
@@ -21339,6 +21480,7 @@ ${r.message}`).join("\n\n\u2015\u2015\u2015\n\n");
     var _a;
     const file = (_a = e.target.files) == null ? void 0 : _a[0];
     if (!file) return;
+    if (badUploadFile(file, "backup", fireToast, e)) return;
     const reader = new FileReader();
     reader.onload = (ev) => {
       try {
