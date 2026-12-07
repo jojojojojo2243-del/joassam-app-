@@ -54,7 +54,7 @@ var __spreadValues = (a, b) => {
 var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
 const { useState, useMemo, useRef, useEffect } = React;
 const IS_TEST = typeof window !== "undefined" && /test/i.test(window.location.hostname + window.location.pathname);
-const APP_VERSION = 307;
+const APP_VERSION = 309;
 const SAFE_MIN_VERSION = 149;
 const DATA_DOC = IS_TEST ? "test_main" : "main";
 const RECORD_CHUNK_SIZE = 400;
@@ -668,7 +668,92 @@ function scanAmbiguousNewEntries(newEntries, originalList) {
   });
   return results;
 }
-function findMissingCustomersFromOrders(ordersToScan, existingCustomers) {
+// v308: 업체 목록에 있는 사람(이윤정·맹순정·배수련처럼 사람 이름으로 된 업체)은 고객 목록에 새로 넣지 않음
+//  - 전화번호가 업체 번호와 같으면 업체
+//  - 이름이 업체와 같으면 업체 (단, 양쪽 다 진짜 전화번호가 있는데 서로 다르면 같은 이름의 다른 사람 → 고객)
+function __isVendorParty(name, phone, vendors) {
+  const dg = (p) => String(p || "").replace(/\D/g, "");
+  const real = (p) => p.length >= 8 && !/^050/.test(p);
+  const nm = String(name || "").replace(/\s/g, ""), ph = dg(phone);
+  for (const v of vendors || []) {
+    if (!v || !v.name) continue;
+    const vp = dg(v.phone);
+    if (real(ph) && real(vp) && vp === ph) return v;
+    if (nm && String(v.name).replace(/\s/g, "") === nm && !(real(ph) && real(vp) && vp !== ph)) return v;
+  }
+  return null;
+}
+// v308: 택배 / 직접 배달 — 업체마다 기본값(택배·직접 배달·둘 다), 주문마다 바꿀 수 있음
+function orderIsDirect(o, vendors) {
+  if (!o) return false;
+  if (o.delivery === "direct") return true;
+  if (o.delivery === "parcel") return false;
+  if (!o.vendorId) return false;
+  const v = (vendors || []).find((x) => x && x.id === o.vendorId);
+  return !!(v && v.deliveryMode === "direct");
+}
+function bizItemPrice(it, p, vendorId) {
+  // v309: 업체 명세서 단가 — 주문에 소비자가가 잘못 들어가 있으면 업체 단가(개별 단가 → 도매가)로 바로잡음
+  const stored = it && it.price != null && it.price !== "" ? Number(it.price) || 0 : null;
+  if (!p) return stored || 0;
+  const vp = vendorId && p.vendorPrices && p.vendorPrices[vendorId] != null ? Number(p.vendorPrices[vendorId]) || 0 : 0;
+  const biz = vp || Number(p.wholesalePrice) || 0;
+  if (stored == null || stored === 0) return biz || Number(p.price) || 0;
+  if (biz && stored === (Number(p.price) || 0) && biz !== stored) return biz;
+  return stored;
+}
+function fmtBizNo(s) { const d = String(s || "").replace(/\D/g, ""); return d.length === 10 ? d.slice(0, 3) + "-" + d.slice(3, 5) + "-" + d.slice(5) : String(s || "").trim(); }
+function bizNoValid(s) { const d = String(s || "").replace(/\D/g, ""); if (d.length !== 10) return false; const w = [1, 3, 7, 1, 3, 7, 1, 3, 5]; let sum = 0; for (let i = 0; i < 9; i++) sum += Number(d[i]) * w[i]; sum += Math.floor(Number(d[8]) * 5 / 10); return (10 - sum % 10) % 10 === Number(d[9]); }
+function fmtPhoneKR(s) {
+  const raw = String(s || "").trim(); const d = raw.replace(/\D/g, "");
+  if (!d) return raw;
+  if (/^02/.test(d)) { if (d.length === 9) return d.slice(0, 2) + "-" + d.slice(2, 5) + "-" + d.slice(5); if (d.length === 10) return d.slice(0, 2) + "-" + d.slice(2, 6) + "-" + d.slice(6); return raw; }
+  if (d.length === 11) return d.slice(0, 3) + "-" + d.slice(3, 7) + "-" + d.slice(7);
+  if (d.length === 10) return d.slice(0, 3) + "-" + d.slice(3, 6) + "-" + d.slice(6);
+  if (d.length === 8 && /^1[5-9]/.test(d)) return d.slice(0, 4) + "-" + d.slice(4);
+  return raw;
+}
+function emailValid(s) { return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(s || "").trim()); }
+function cleanVendorForm(f) {
+  const o = Object.assign({}, f || {});
+  o.name = String(o.name || "").replace(/\s+/g, " ").trim();
+  o.bizNo = fmtBizNo(o.bizNo);
+  o.phone = fmtPhoneKR(o.phone);
+  o.email = String(o.email || "").replace(/\s/g, "").toLowerCase();
+  o.address = String(o.address || "").replace(/\s+/g, " ").trim();
+  o.ceo = String(o.ceo || "").trim();
+  return o;
+}
+function vendorInfoIssues(v) {
+  const out = [];
+  if (!v) return out;
+  if (!String(v.name || "").trim()) out.push("상호명이 비어 있어요");
+  if (String(v.bizNo || "").trim() && !bizNoValid(v.bizNo)) out.push("사업자번호가 맞지 않아요 (숫자 10자리, 사업자등록증과 비교해 주세요)");
+  const pd = String(v.phone || "").replace(/\D/g, "");
+  if (String(v.phone || "").trim() && (pd.length < 8 || pd.length > 11)) out.push("전화번호 자리수가 맞지 않아요");
+  if (String(v.email || "").trim() && !emailValid(v.email)) out.push("이메일 형식이 맞지 않아요 (예: abc@naver.com)");
+  if (String(v.address || "").trim() && String(v.address).replace(/\s/g, "").length < 6) out.push("주소가 너무 짧아요");
+  return out;
+}
+function vendorMissing(v) {
+  const m = [];
+  if (!v) return m;
+  if (!String(v.bizNo || "").trim()) m.push("사업자번호");
+  if (!String(v.email || "").trim()) m.push("계산서 이메일");
+  if (!String(v.phone || "").trim()) m.push("전화번호");
+  if (!String(v.address || "").trim()) m.push("주소");
+  return m;
+}
+function VendorInfoCheck({ form }) {
+  const iss = vendorInfoIssues(form);
+  const miss = vendorMissing(form);
+  if (!iss.length && !miss.length) return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: "#27500A", background: "#EAF5EC", borderRadius: 8, padding: "6px 10px", marginBottom: 10 } }, "✅ 업체 정보가 모두 바르게 들어갔어요");
+  return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, lineHeight: 1.6, background: "#FFF6E8", border: "1px solid #F0D3A0", borderRadius: 8, padding: "6px 10px", marginBottom: 10 } },
+    iss.map((t, i) => /* @__PURE__ */ React.createElement("div", { key: "i" + i, style: { color: "#A32D2D", fontWeight: 700 } }, "⚠ ", t)),
+    miss.length ? /* @__PURE__ */ React.createElement("div", { style: { color: "#8A5A00" } }, "빠진 정보: ", miss.join(" \xB7 ")) : null,
+    /* @__PURE__ */ React.createElement("div", { style: { color: "#888780", fontSize: 10.5 } }, "저장하면 사업자번호·전화번호는 자동으로 칸 모양(000-00-00000)에 맞춰져요"));
+}
+function findMissingCustomersFromOrders(ordersToScan, existingCustomers, vendorList) {
   const normPhone = (p) => String(p || "").replace(/[^0-9]/g, "");
   const existing = existingCustomers;
   const findExisting = (name, phone, address, extraList) => {
@@ -681,7 +766,7 @@ function findMissingCustomersFromOrders(ordersToScan, existingCustomers) {
     const snd = o.sender || {};
     const recipName = (recip.name || "").trim();
     const recipPhone = (recip.phone || "").trim();
-    if (recipName || recipPhone) {
+    if ((recipName || recipPhone) && !__isVendorParty(recipName, recipPhone, vendorList)) {
       if (!findExisting(recipName, recipPhone, recip.address, toAdd)) {
         const isGift = snd.name && snd.name.trim() !== recipName || normPhone(snd.phone) && normPhone(snd.phone) !== normPhone(recipPhone);
         const giftMemo = isGift && (snd.name || snd.phone) ? `\uBCF4\uB0B4\uB294\uBD84: ${snd.name || ""}\uB2D8 ${snd.phone || ""}`.trim() : "";
@@ -698,7 +783,7 @@ function findMissingCustomersFromOrders(ordersToScan, existingCustomers) {
     const sndName = (snd.name || "").trim();
     const sndPhone = (snd.phone || "").trim();
     const sndDiffers = sndName !== recipName || normPhone(sndPhone) !== normPhone(recipPhone);
-    if ((sndName || sndPhone) && sndDiffers) {
+    if ((sndName || sndPhone) && sndDiffers && !__isVendorParty(sndName, sndPhone, vendorList)) {
       if (!findExisting(sndName, sndPhone, "", toAdd)) {
         toAdd.push({
           id: uid("c"),
@@ -10784,6 +10869,59 @@ function vo2DiagPush(rec) {
     localStorage.setItem(VO2_DIAG_KEY, JSON.stringify(arr.slice(-50)));
   } catch (e) {}
 }
+function writeXlsxA4(wb, name, opts) {
+  // v309: 인쇄할 때 A4 한 장 폭에 맞게 (엑셀 '페이지에 맞춤' 설정을 파일에 넣음)
+  try {
+    const fitH = opts && opts.fitHeight != null ? opts.fitHeight : 1;
+    const buf = XLSX.write(wb, { bookType: "xlsx", type: "array" });
+    const cfb = XLSX.CFB.read(new Uint8Array(buf), { type: "array" });
+    let changed = 0;
+    cfb.FullPaths.forEach((pth, i) => {
+      if (!/xl\/worksheets\/sheet\d+\.xml$/.test(pth)) return;
+      const ent = cfb.FileIndex[i];
+      let xml = new TextDecoder().decode(ent.content);
+      if (xml.indexOf("<pageSetup") >= 0) return;
+      xml = xml.replace(/(<worksheet[^>]*>)/, '$1<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>');
+      const ps = `<pageSetup paperSize="9" orientation="portrait" fitToWidth="1" fitToHeight="${fitH}"/>`;
+      if (/<pageMargins[^>]*\/>/.test(xml)) xml = xml.replace(/(<pageMargins[^>]*\/>)/, '<printOptions horizontalCentered="1"/>$1' + ps);
+      else {
+        const pm = '<printOptions horizontalCentered="1"/><pageMargins left="0.3" right="0.3" top="0.4" bottom="0.4" header="0.2" footer="0.2"/>' + ps;
+        if (xml.indexOf("<ignoredErrors") >= 0) xml = xml.replace("<ignoredErrors", pm + "<ignoredErrors");
+        else xml = xml.replace("</worksheet>", pm + "</worksheet>");
+      }
+      ent.content = new TextEncoder().encode(xml);
+      ent.size = ent.content.length;
+      changed++;
+    });
+    if (!changed) throw new Error("no sheet");
+    // 여러 장일 때 표 머리줄을 장마다 다시 찍기
+    if (opts && opts.titleRow && opts.sheetName) {
+      cfb.FullPaths.forEach((pth, i) => {
+        if (!/xl\/workbook\.xml$/.test(pth)) return;
+        const ent = cfb.FileIndex[i];
+        let xml = new TextDecoder().decode(ent.content);
+        if (xml.indexOf("_xlnm.Print_Titles") >= 0 || xml.indexOf("</sheets>") < 0) return;
+        const dn = `<definedName name="_xlnm.Print_Titles" localSheetId="0">'${opts.sheetName}'!$${opts.titleRow}:$${opts.titleRow}</definedName>`;
+        if (xml.indexOf("<definedNames>") >= 0) xml = xml.replace("<definedNames>", "<definedNames>" + dn);
+        else xml = xml.replace("</sheets>", "</sheets><definedNames>" + dn + "</definedNames>");
+        ent.content = new TextEncoder().encode(xml);
+        ent.size = ent.content.length;
+      });
+    }
+    const out = XLSX.CFB.write(cfb, { fileType: "zip", type: "array" });
+    if (typeof window !== "undefined" && window.__saveXlsxBytes) { window.__saveXlsxBytes(out, name); return; }
+    const blob = new Blob([out], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(url); try { a.remove(); } catch (e) {} }, 3000);
+  } catch (e) {
+    XLSX.writeFile(wb, name);
+  }
+}
 function vo2DiagExport(obj, name) {
   const txt = JSON.stringify(obj, null, 1);
   try { navigator.clipboard && navigator.clipboard.writeText(txt); } catch (e) {}
@@ -11082,7 +11220,7 @@ function TalkOrderScreen({ products, customers, vendors, orders, geminiKey, crea
     let learned = {}, userDict = {};
     try { learned = typeof getLearnedAliases === "function" ? getLearnedAliases() : {}; } catch (e) {}
     try { userDict = (aiVoiceMemGet(aiUserId()) || {}).approved || {}; } catch (e) {}
-    const db = { products: products || [], customers: customers || [], vendors: vendors || [], orders: orders || [], learnedAliases: learned, productAliases: typeof PRODUCT_ALIASES !== "undefined" ? PRODUCT_ALIASES : {}, userDict, sttAliases: typeof FARM_AI_ALIASES !== "undefined" ? FARM_AI_ALIASES : {} };
+    const db = { products: products || [], customers: (customers || []).filter((c) => !(c && __isVendorParty(c.name, c.phone, vendors))), vendors: vendors || [], orders: orders || [], learnedAliases: learned, productAliases: typeof PRODUCT_ALIASES !== "undefined" ? PRODUCT_ALIASES : {}, userDict, sttAliases: typeof FARM_AI_ALIASES !== "undefined" ? FARM_AI_ALIASES : {} };
     db.__vo2idx = VO2.buildIndex(db);
     dbRef.current = { p: products, c: customers, v: vendors, d: dsig, db };
     return db;
@@ -13225,7 +13363,7 @@ function JarvisSheet({ orders, customers, products, tab, setTab, geminiKey, setS
     try { learned = typeof getLearnedAliases === "function" ? getLearnedAliases() : {}; } catch (e) {}
     let userDict = {};
     try { userDict = (aiVoiceMemGet(aiUserId()) || {}).approved || {}; } catch (e) {}
-    const db = { products: products || [], customers: customers || [], vendors: vendors || [], orders: orders || [], learnedAliases: learned, productAliases: typeof PRODUCT_ALIASES !== "undefined" ? PRODUCT_ALIASES : {}, userDict, sttAliases: typeof FARM_AI_ALIASES !== "undefined" ? FARM_AI_ALIASES : {} };
+    const db = { products: products || [], customers: (customers || []).filter((c) => !(c && __isVendorParty(c.name, c.phone, vendors))), vendors: vendors || [], orders: orders || [], learnedAliases: learned, productAliases: typeof PRODUCT_ALIASES !== "undefined" ? PRODUCT_ALIASES : {}, userDict, sttAliases: typeof FARM_AI_ALIASES !== "undefined" ? FARM_AI_ALIASES : {} };
     db.__vo2idx = VO2.buildIndex(db);
     vo2DbRef.current = { p: products, c: customers, v: vendors, d: _dictSig, db };
     return db;
@@ -16010,6 +16148,7 @@ function App() {
   const manifestRef = useRef({ o: 0, c: 0 }); // v301: 서버에 적힌 묶음 수 (불러온 뒤 비어 있는지 확인용)
   const liveCountRef = useRef({ o: 0, c: 0 });
   liveCountRef.current = { o: orders.length, c: customers.length };
+  const latestVendorsRef = useRef(vendors); latestVendorsRef.current = vendors; // v308
   const snapSeqRef = useRef(0); // v241: 늦게 도착한 옛 데이터가 새 데이터를 덮지 않게
   // v244: 다른 기기 데이터를 받은 직후(화면이 아직 새로 그려지기 전)에 옛 목록으로 저장이 시작되면 방금 받은 주문을 "내가 지운 것"으로 오해해 지워버리는 문제 방지
   const applySeqRef = useRef(0);
@@ -17469,8 +17608,8 @@ function App() {
         const qtyNum = parseInt(String(p.qty || "").replace(/[^0-9]/g, ""), 10) || 1;
         const itemName = prod ? prod.name : (p.product || "").trim();
         const itemKey = prod ? prod.id : itemName;
-        const newItem = prod ? { productId: prod.id, name: prod.name, qty: qtyNum, price: prod.price || 0 } : { productId: null, name: itemName, qty: qtyNum, price: 0 };
         const target = targets[targets.length - 1];
+        const newItem = prod ? { productId: prod.id, name: prod.name, qty: qtyNum, price: effectiveItemPrice({}, prod, !!(target && target.vendorId), target && target.vendorId) } : { productId: null, name: itemName, qty: qtyNum, price: 0 };
         setOrders((prev) => {
           let next = prev.map((o) => {
             if (o.id !== target.id) return o;
@@ -18695,6 +18834,18 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
   function removeCustomer(id) {
     setCustomers((prev) => prev.filter((c) => c.id !== id));
   }
+  // v308: 업체 목록에도 있는 사람이 고객 목록에 겹쳐 있으면 → 고객 쪽에서만 빼기 (업체·주문 기록은 그대로)
+  const vendorDupes = React.useMemo(() => (customers || []).filter((c) => c && __isVendorParty(c.name, c.phone, vendors)), [customers, vendors]);
+  function removeVendorDupes() {
+    const list = vendorDupes.slice();
+    if (!list.length) return;
+    const go = () => {
+      try { const XL = typeof XLSX !== "undefined" ? XLSX : null; if (XL) { const ws = XL.utils.json_to_sheet(list.map((c) => ({ "\uC774\uB984": c.name, "\uC804\uD654\uBC88\uD638": c.phone || "", "\uC8FC\uC18C": c.address || "", "\uBA54\uBAA8": c.memo || "" }))); const wb = XL.utils.book_new(); XL.utils.book_append_sheet(wb, ws, "\uBE7C\uB294\uACE0\uAC1D"); XL.writeFile(wb, "\uC5C5\uCCB4\uC640\uACB9\uCE5C\uACE0\uAC1D_\uBC31\uC5C5.xls", { bookType: "biff8" }); } } catch (e) {}
+      removeCustomersMulti(list.map((c) => c.id));
+      try { logDiag("vendor_dupes_removed", { n: list.length }); } catch (e) {}
+    };
+    askConfirm(`\uACE0\uAC1D \uBAA9\uB85D\uC5D0\uC11C ${list.length}\uBA85\uC744 \uBE84\uAE4C\uC694?\n${list.slice(0, 10).map((c) => c.name).join(", ")}${list.length > 10 ? " \u2026" : ""}\n\n\uC5C5\uCCB4 \uBAA9\uB85D\uACFC \uC8FC\uBB38 \uAE30\uB85D\uC740 \uADF8\uB300\uB85C\uC774\uACE0, \uBE7C\uAE30 \uC804\uC5D0 \uBA85\uB2E8\uC744 \uC5D1\uC140\uB85C \uC800\uC7A5\uD574\uC694.`, go, "\uACE0\uAC1D\uC5D0\uC11C \uBE7C\uAE30");
+  }
   function removeCustomersMulti(ids) {
     try { allowBulkDrop("customers", customers.length - (ids ? ids.length || ids.size || 0 : 0) - 5); } catch (e) {}
     const idSet = new Set(ids);
@@ -18789,7 +18940,7 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
       return;
     }
     const cols = ["\uC5C5\uCCB4\uBA85", "\uC0AC\uC5C5\uC790\uBC88\uD638", "\uB300\uD45C\uC790", "\uC804\uD654\uBC88\uD638", "\uC8FC\uC18C", "\uBA54\uBAA8"];
-    const rows = [...vendors].sort(compareByName).map((v) => ({ "\uC5C5\uCCB4\uBA85": v.name, "\uC0AC\uC5C5\uC790\uBC88\uD638": v.bizNo || "", "\uB300\uD45C\uC790": v.ceo || "", "\uC804\uD654\uBC88\uD638": v.phone || "", "\uC8FC\uC18C": v.address || "", "\uBA54\uBAA8": v.memo || "" }));
+    const rows = [...vendors].sort(compareByName).map((v) => ({ "\uC5C5\uCCB4\uBA85": v.name, "\uC0AC\uC5C5\uC790\uBC88\uD638": v.bizNo || "", "\uB300\uD45C\uC790": v.ceo || "", "\uC804\uD654\uBC88\uD638": v.phone || "", "\uC774\uBA54\uC77C": v.email || "", "\uC8FC\uC18C": v.address || "", "\uBA54\uBAA8": v.memo || "" }));
     downloadWorkbook(rows, "Vendors", nextFilename("\uC5C5\uCCB4\uBAA9\uB85D"), cols);
     fireToast("\uC5C5\uCCB4\uBAA9\uB85D\uC744 \uB2E4\uC6B4\uB85C\uB4DC\uD588\uC2B5\uB2C8\uB2E4");
   }
@@ -18803,7 +18954,7 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
       const parsed = rows.map((r) => {
         const name = String(r["\uC5C5\uCCB4\uBA85"] || r["\uC0C1\uD638"] || r["\uC774\uB984"] || "").trim();
         if (!name) return null;
-        return { id: uid("v"), name, bizNo: String(r["\uC0AC\uC5C5\uC790\uBC88\uD638"] || "").trim(), ceo: String(r["\uB300\uD45C\uC790"] || r["\uC131\uBA85"] || "").trim(), phone: String(r["\uC804\uD654\uBC88\uD638"] || r["\uC804\uD654"] || "").trim(), address: String(r["\uC8FC\uC18C"] || "").trim(), memo: String(r["\uBA54\uBAA8"] || "").trim() };
+        return { id: uid("v"), name, bizNo: String(r["\uC0AC\uC5C5\uC790\uBC88\uD638"] || "").trim(), ceo: String(r["\uB300\uD45C\uC790"] || r["\uC131\uBA85"] || "").trim(), phone: String(r["\uC804\uD654\uBC88\uD638"] || r["\uC804\uD654"] || "").trim(), address: String(r["\uC8FC\uC18C"] || "").trim(), email: String(r["\uC774\uBA54\uC77C"] || r["\uACC4\uC0B0\uC11C\uC774\uBA54\uC77C"] || r["email"] || "").replace(/\s/g, ""), memo: String(r["\uBA54\uBAA8"] || "").trim() };
       }).filter(Boolean);
       if (parsed.length === 0) {
         fireToast("\uCD94\uAC00\uD560 \uC5C5\uCCB4 \uC815\uBCF4\uB97C \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4");
@@ -18847,7 +18998,7 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
         unit: p ? p.unit || "kg" : it.unit || "kg",
         // ★ v76: 규격 보존
         qty: it.qty,
-        price: effectiveItemPrice(it, p, true, order.vendorId)
+        price: order.vendorId ? bizItemPrice(it, p, order.vendorId) : effectiveItemPrice(it, p, true, order.vendorId)
         // ★ v76: 업체 명세서는 도매가 기준(저장 단가 우선)
       };
     });
@@ -19035,14 +19186,45 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
       fireToast(`${startDate} ~ ${endDate} \uAE30\uAC04\uC5D0 ${vName}\uC758 \uAC70\uB798\uBA85\uC138\uC11C\uAC00 \uC5C6\uC5B4\uC694`);
       return;
     }
-    const lineItems = [];
-    let grandTotal = 0;
+    // v309: 날짜마다 그 달에 나간 품목을 모두 한 줄씩 (안 나간 날은 0) + 업체 단가 바로잡기
+    const pByName = {};
+    (products || []).forEach((p) => { if (p && p.name) pByName[invNormNS(p.name)] = p; });
+    const prodOrder = {};
+    (products || []).forEach((p, i) => { if (p && p.name) prodOrder[invNormNS(p.name)] = i; });
+    const dayMap = {};
+    const names = [];
+    const nameInfo = {};
     list.forEach((inv) => {
       (inv.items || []).forEach((it) => {
-        const amount = (it.price || 0) * (it.qty || 0);
-        grandTotal += amount;
-        lineItems.push({ date: inv.date, name: it.name || "\uC0C1\uD488", unit: it.unit || "kg", qty: it.qty || 0, price: it.price || 0, amount });
+        const nm = String(it.name || "\uC0C1\uD488").trim();
+        const k = invNormNS(nm);
+        const p = pByName[k] || (it.productId ? productMap[it.productId] : null);
+        const price = inv.manualEdited ? Number(it.price) || 0 : bizItemPrice(it, p, vendorId);
+        if (!nameInfo[k]) { nameInfo[k] = { name: nm, unit: it.unit || (p && p.unit) || "kg", price, p }; names.push(k); }
+        const d = (dayMap[inv.date] = dayMap[inv.date] || {});
+        if (!d[k]) d[k] = { qty: 0, amount: 0, price };
+        d[k].qty += Number(it.qty) || 0;
+        d[k].amount += price * (Number(it.qty) || 0);
+        d[k].price = price;
+        nameInfo[k].price = price;
       });
+    });
+    names.sort((a, b) => (prodOrder[a] != null ? prodOrder[a] : 9999) - (prodOrder[b] != null ? prodOrder[b] : 9999) || nameInfo[a].name.localeCompare(nameInfo[b].name, "ko"));
+    const dates = Object.keys(dayMap).sort();
+    const lineItems = [];
+    let grandTotal = 0;
+    dates.forEach((date) => {
+      let dayTotal = 0;
+      names.forEach((k, idx) => {
+        const cell = dayMap[date][k];
+        const info = nameInfo[k];
+        const qty = cell ? cell.qty : 0;
+        const price = cell ? cell.price : info.p ? bizItemPrice({}, info.p, vendorId) : info.price;
+        const amount = cell ? cell.amount : 0;
+        dayTotal += amount;
+        lineItems.push({ date, first: idx === 0, name: info.name, unit: info.unit, qty, price, amount, zero: !qty });
+      });
+      grandTotal += dayTotal;
     });
     const ws = {};
     const colLetter = (n) => {
@@ -19074,102 +19256,86 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
       if (opts.fill) ws[addr].s.fill = { fgColor: { rgb: opts.fill }, patternType: "solid" };
       if (opts.num) ws[addr].z = "#,##0";
     };
-    const NCOLS = 7;
-    set(0, 0, "\uAC70   \uB798   \uBA85   \uC138   \uC11C");
-    styleCell(0, 0, { sz: 20, bold: true, color: "1F4E9C", border: {} });
-    set(0, 4, `\uAE30\uAC04: ${startDate} ~ ${endDate}`);
-    styleCell(0, 4, { sz: 11, align: "right", border: {} });
-    set(2, 0, "\uACF5\uAE09\uBC1B\uB294\uC790");
-    styleCell(2, 0, { bold: true, fill: "EAF1FB" });
-    set(2, 1, "\uC0C1\uD638(\uC5C5\uCCB4\uBA85)");
-    styleCell(2, 1, { sz: 9 });
-    set(2, 2, vName);
-    styleCell(2, 2, { bold: true, color: "1F4E9C", sz: 12 });
-    set(3, 1, "\uC8FC\uC18C");
-    styleCell(3, 1, { sz: 9 });
-    set(3, 2, (vendor == null ? void 0 : vendor.address) || "");
-    styleCell(3, 2, { align: "left" });
-    set(4, 1, "\uC5F0\uB77D\uCC98");
-    styleCell(4, 1, { sz: 9 });
-    set(4, 2, (vendor == null ? void 0 : vendor.phone) || "");
-    styleCell(4, 2, {});
-    set(2, 4, "\uACF5\uAE09\uC790");
-    styleCell(2, 4, { bold: true, fill: "EAF1FB" });
-    set(2, 5, "\uC0C1\uD638(\uBC95\uC778\uBA85)");
-    styleCell(2, 5, { sz: 9 });
-    set(2, 6, supplier.name || "");
-    styleCell(2, 6, { bold: true, color: "1F4E9C", sz: 12 });
-    set(3, 5, "\uC0AC\uC5C5\uC790\uBC88\uD638");
-    styleCell(3, 5, { sz: 9 });
-    set(3, 6, supplier.bizNo || "");
-    styleCell(3, 6, {});
-    set(4, 5, "\uC804\uD654\uBC88\uD638");
-    styleCell(4, 5, { sz: 9 });
-    set(4, 6, supplier.phone || "");
-    styleCell(4, 6, {});
-    set(5, 0, "\uD569\uACC4\uAE08\uC561");
-    styleCell(5, 0, { bold: true, fill: "EAF1FB" });
-    set(5, 1, "\u20A9" + grandTotal.toLocaleString());
-    styleCell(5, 1, { bold: true, color: "1F4E9C", sz: 12 });
-    set(5, 4, "\uAC70\uB798\uAC74\uC218");
-    styleCell(5, 4, { bold: true, fill: "EAF1FB" });
-    set(5, 5, `${list.length}\uAC74 (\uD488\uBAA9 ${lineItems.length}\uAC1C)`);
-    styleCell(5, 5, { bold: true });
-    for (let c = 2; c <= 3; c++) styleCell(5, c, {});
-    for (let c = 6; c <= 6; c++) styleCell(5, c, {});
-    const HEAD = 7;
-    ["\uC6D4", "\uC77C", "\uD488\uBAA9", "\uADDC\uACA9", "\uC218\uB7C9", "\uB2E8\uAC00", "\uACF5\uAE09\uAC00\uC561"].forEach((t, c) => {
-      set(HEAD, c, t);
-      styleCell(HEAD, c, { bold: true, fill: "EAF1FB", sz: 10 });
-    });
-    lineItems.forEach((it, i) => {
+    // v309: A4 한 장 폭에 꽉 차게 — 위쪽은 공급받는자/공급자, 아래는 날짜·품목 (날짜 바뀌면 굵은 선)
+    const NCOLS = 8;
+    const thick = { style: "thick", color: { rgb: "000000" } };
+    const box = (r1, c1, r2, c2, v, opts) => { set(r1, c1, v); for (let r = r1; r <= r2; r++) for (let c = c1; c <= c2; c++) styleCell(r, c, opts || {}); if (r2 > r1 || c2 > c1) merges.push({ s: { r: r1, c: c1 }, e: { r: r2, c: c2 } }); };
+    const merges = [];
+    box(0, 0, 0, 3, "거   래   명   세   서", { sz: 22, bold: true, color: "1F4E9C", border: {} });
+    box(0, 4, 0, 7, `기간: ${startDate} ~ ${endDate}`, { sz: 11, align: "right", border: {} });
+    const vb = fmtBizNo(vendor && vendor.bizNo || "");
+    box(2, 0, 5, 0, "공급\n받는자", { bold: true, fill: "EAF1FB", sz: 11 });
+    box(2, 1, 2, 1, "상호", { sz: 10 });
+    box(2, 2, 2, 3, vName, { bold: true, color: "1F4E9C", sz: 13 });
+    box(3, 1, 3, 1, "사업자번호", { sz: 10 });
+    box(3, 2, 3, 3, vb, { sz: 11 });
+    box(4, 1, 4, 1, "주소", { sz: 10 });
+    box(4, 2, 4, 3, (vendor && vendor.address) || "", { sz: 10, align: "left" });
+    box(5, 1, 5, 1, "연락처", { sz: 10 });
+    box(5, 2, 5, 3, (vendor && vendor.phone) || "", { sz: 11 });
+    box(2, 4, 5, 4, "공급자", { bold: true, fill: "EAF1FB", sz: 11 });
+    box(2, 5, 2, 5, "상호", { sz: 10 });
+    box(2, 6, 2, 7, supplier.name || "", { bold: true, color: "1F4E9C", sz: 13 });
+    box(3, 5, 3, 5, "사업자번호", { sz: 10 });
+    box(3, 6, 3, 7, supplier.bizNo || "", { sz: 11 });
+    box(4, 5, 4, 5, "대표자", { sz: 10 });
+    box(4, 6, 4, 7, supplier.ceo || "", { sz: 11 });
+    box(5, 5, 5, 5, "전화번호", { sz: 10 });
+    box(5, 6, 5, 7, supplier.phone || "", { sz: 11 });
+    box(6, 0, 6, 1, "합계금액", { bold: true, fill: "EAF1FB", sz: 11 });
+    box(6, 2, 6, 3, "₩ " + grandTotal.toLocaleString(), { bold: true, color: "1F4E9C", sz: 14 });
+    box(6, 4, 6, 5, "거래일수 \xB7 품목", { bold: true, fill: "EAF1FB", sz: 10 });
+    box(6, 6, 6, 7, `${dates.length}일 \xB7 ${names.length}가지`, { bold: true, sz: 11 });
+    const HEAD = 8;
+    ["월", "일", "품목", "규격", "수량", "단가", "공급가액", "비고"].forEach((t, c) => { set(HEAD, c, t); styleCell(HEAD, c, { bold: true, fill: "EAF1FB", sz: 11 }); });
+    const MIN_ROWS = 27;
+    const rowCount = Math.max(lineItems.length, MIN_ROWS);
+    for (let i = 0; i < rowCount; i++) {
       const r = HEAD + 1 + i;
+      const it = lineItems[i];
+      if (!it) { for (let c = 0; c < NCOLS; c++) { set(r, c, ""); styleCell(r, c, { sz: 10 }); } continue; }
       const parts = (it.date || "").split("-");
-      set(r, 0, parts[1] ? Number(parts[1]) : "");
-      styleCell(r, 0, { sz: 9 });
-      set(r, 1, parts[2] ? Number(parts[2]) : "");
-      styleCell(r, 1, { sz: 9 });
-      set(r, 2, it.name);
-      styleCell(r, 2, { sz: 9, align: "left" });
-      set(r, 3, it.unit);
-      styleCell(r, 3, { sz: 9 });
-      set(r, 4, it.qty);
-      styleCell(r, 4, { sz: 9, num: true });
-      set(r, 5, it.price);
-      styleCell(r, 5, { sz: 9, num: true, align: "right" });
-      set(r, 6, it.amount);
-      styleCell(r, 6, { sz: 9, num: true, align: "right" });
-    });
-    const SUM = HEAD + 1 + lineItems.length;
-    set(SUM, 0, "\uD569      \uACC4");
-    styleCell(SUM, 0, { bold: true, fill: "EAF1FB" });
-    for (let c = 1; c <= 5; c++) styleCell(SUM, c, { fill: "EAF1FB" });
-    set(SUM, 6, grandTotal);
-    styleCell(SUM, 6, { bold: true, num: true, align: "right", fill: "EAF1FB" });
-    for (let c = 0; c < NCOLS; c++) {
-      const topAddr = A(2, c);
-      if ((_b = (_a = ws[topAddr]) == null ? void 0 : _a.s) == null ? void 0 : _b.border) ws[topAddr].s.border.top = medium;
-      const botAddr = A(SUM, c);
-      if ((_d = (_c = ws[botAddr]) == null ? void 0 : _c.s) == null ? void 0 : _d.border) ws[botAddr].s.border.bottom = medium;
+      const gray = it.zero ? "A0A0A0" : void 0;
+      // 날짜는 그날 첫 줄에만 한 번
+      set(r, 0, it.first && parts[1] ? Number(parts[1]) : ""); styleCell(r, 0, { sz: 10 });
+      set(r, 1, it.first && parts[2] ? Number(parts[2]) : ""); styleCell(r, 1, { sz: 10 });
+      set(r, 2, it.name); styleCell(r, 2, { sz: 10, align: "left", color: gray });
+      set(r, 3, it.unit); styleCell(r, 3, { sz: 10, color: gray });
+      set(r, 4, it.qty); styleCell(r, 4, { sz: 10, num: true, color: gray });
+      set(r, 5, it.price); styleCell(r, 5, { sz: 10, num: true, align: "right", color: gray });
+      set(r, 6, it.amount); styleCell(r, 6, { sz: 10, num: true, align: "right", color: gray });
+      set(r, 7, ""); styleCell(r, 7, { sz: 10 });
+      if (it.first && i > 0) for (let c = 0; c < NCOLS; c++) { ws[A(r, c)].s.border.top = thick; const up = ws[A(r - 1, c)]; if (up && up.s && up.s.border) up.s.border.bottom = thick; }
     }
-    for (let r = 2; r <= SUM; r++) {
-      const leftAddr = A(r, 0);
-      if ((_f = (_e = ws[leftAddr]) == null ? void 0 : _e.s) == null ? void 0 : _f.border) ws[leftAddr].s.border.left = medium;
-      const rightAddr = A(r, NCOLS - 1);
-      if ((_h = (_g = ws[rightAddr]) == null ? void 0 : _g.s) == null ? void 0 : _h.border) ws[rightAddr].s.border.right = medium;
-    }
-    ws["!cols"] = [{ wch: 5 }, { wch: 5 }, { wch: 22 }, { wch: 8 }, { wch: 8 }, { wch: 10 }, { wch: 12 }];
-    ws["!merges"] = [
-      { s: { r: 0, c: 0 }, e: { r: 0, c: 3 } },
-      { s: { r: 0, c: 4 }, e: { r: 0, c: 6 } },
-      { s: { r: 5, c: 2 }, e: { r: 5, c: 3 } },
-      { s: { r: SUM, c: 0 }, e: { r: SUM, c: 5 } }
-    ];
+    // v309: 입금 계좌 (하루치 거래명세표처럼 합계 바로 위)
+    const BANKROW = HEAD + 1 + rowCount;
+    box(BANKROW, 0, BANKROW, 1, "\uC785\uAE08 \uACC4\uC88C", { bold: true, fill: "EAF1FB", sz: 10 });
+    box(BANKROW, 2, BANKROW, 7, supplier.bank || "", { bold: true, sz: 11 });
+    const SUM = BANKROW + 1;
+    box(SUM, 0, SUM, 5, "합      계", { bold: true, fill: "EAF1FB", sz: 11 });
+    box(SUM, 6, SUM, 6, grandTotal, { bold: true, num: true, align: "right", fill: "EAF1FB", sz: 11 });
+    box(SUM, 7, SUM, 7, "", { fill: "EAF1FB" });
+    // 바깥 굵은 테두리 (위 칸 / 아래 표)
+    const frame = (r1, r2) => {
+      for (let c = 0; c < NCOLS; c++) { const t = ws[A(r1, c)]; if (t && t.s && t.s.border) t.s.border.top = medium; const b = ws[A(r2, c)]; if (b && b.s && b.s.border) b.s.border.bottom = medium; }
+      for (let r = r1; r <= r2; r++) { const l = ws[A(r, 0)]; if (l && l.s && l.s.border) l.s.border.left = medium; const rt = ws[A(r, NCOLS - 1)]; if (rt && rt.s && rt.s.border) rt.s.border.right = medium; }
+    };
+    frame(2, 6);
+    frame(HEAD, SUM);
+    ws["!cols"] = [{ wch: 6 }, { wch: 11 }, { wch: 24 }, { wch: 9 }, { wch: 8 }, { wch: 11 }, { wch: 14 }, { wch: 12 }];
+    const rows = [];
+    rows[0] = { hpt: 36 }; rows[1] = { hpt: 8 };
+    for (let r = 2; r <= 6; r++) rows[r] = { hpt: 24 };
+    rows[7] = { hpt: 10 };
+    for (let r = HEAD; r <= SUM; r++) rows[r] = { hpt: 20 };
+    ws["!rows"] = rows;
+    ws["!merges"] = merges;
+    ws["!margins"] = { left: 0.4, right: 0.4, top: 0.5, bottom: 0.5, header: 0.2, footer: 0.2 };
     ws["!ref"] = "A1:" + A(SUM, NCOLS - 1);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "\uC815\uC0B0\uC11C");
-    XLSX.writeFile(wb, `\uAC70\uB798\uBA85\uC138\uC11C_${vName}_\uC815\uC0B0(${startDate}~${endDate}).xlsx`); // 거래명세서는 표 테두리 때문에 .xlsx 유지
-    fireToast(`${vName} \uC815\uC0B0\uC11C (\uAC70\uB798 ${list.length}\uAC74, \uD569\uACC4 ${grandTotal.toLocaleString()}\uC6D0)\uB97C \uB2E4\uC6B4\uB85C\uB4DC\uD588\uC5B4\uC694`);
+    writeXlsxA4(wb, `\uAC70\uB798\uBA85\uC138\uC11C_${vName}_\uC815\uC0B0(${startDate}~${endDate}).xlsx`, { fitHeight: 0, titleRow: 9, sheetName: "\uC815\uC0B0\uC11C" });
+    fireToast(`${vName} \uC815\uC0B0\uC11C (${dates.length}\uC77C, \uD569\uACC4 ${grandTotal.toLocaleString()}\uC6D0)\uB97C \uB2E4\uC6B4\uB85C\uB4DC\uD588\uC5B4\uC694`);
   }
   function addInvoice(inv) {
     setInvoices((prev) => [__spreadProps(__spreadValues({}, inv), { id: uid("inv"), createdAt: nowStamp() }), ...prev]);
@@ -19290,10 +19456,15 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
     styleCell(0, 27, { sz: 9 });
     set(2, 0, "\uACF5\uAE09\uBC1B\uB294\uC790");
     styleCell(2, 0, { bold: true });
-    set(2, 2, "\uC0C1  \uD638\n(\uBC95\uC778\uBA85)");
+    set(2, 2, "\uC0C1  \uD638");
     styleCell(2, 2, { sz: 9 });
     set(2, 5, vName);
     styleCell(2, 5, { bold: true, color: "1F4E9C", sz: 12 });
+    // v309: 공급받는자 사업자등록번호
+    set(3, 2, "\uB4F1\uB85D\uBC88\uD638");
+    styleCell(3, 2, { sz: 9 });
+    set(3, 5, fmtBizNo(vendor && vendor.bizNo || ""));
+    styleCell(3, 5, { bold: true, align: "center" });
     set(2, 15, "\uADC0\uD558");
     styleCell(2, 15, {});
     set(2, 17, "\uACF5\n\uAE09\n\uC790");
@@ -19452,8 +19623,10 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
       M(1, 0, 1, 6),
       M(1, 27, 1, 32),
       M(2, 0, 9, 1),
-      M(2, 2, 3, 4),
-      M(2, 5, 3, 14),
+      M(2, 2, 2, 4),
+      M(3, 2, 3, 4),
+      M(2, 5, 2, 14),
+      M(3, 5, 3, 14),
       M(2, 15, 3, 16),
       M(2, 17, 9, 17),
       M(2, 18, 3, 20),
@@ -19508,7 +19681,7 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
     });
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, Number(mm) + "." + Number(dd));
-    XLSX.writeFile(wb, `\uAC70\uB798\uBA85\uC138\uC11C_${vName}_${dateStr.replace(/-/g, "")}.xlsx`); // 거래명세서는 표 테두리 때문에 .xlsx 유지
+    writeXlsxA4(wb, `\uAC70\uB798\uBA85\uC138\uC11C_${vName}_${dateStr.replace(/-/g, "")}.xlsx`, { fitHeight: 1 });
     fireToast(`${vName} \uAC70\uB798\uBA85\uC138\uC11C\uB97C \uC0DD\uC131\uD588\uC2B5\uB2C8\uB2E4`);
   }
   function changeCartQty(deliveryId, productId, delta) {
@@ -19677,7 +19850,7 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
   }
   function registerNewCustomersFromOrders(ordersToScan) {
     setCustomers((prevCustomers) => {
-      const toAdd = findMissingCustomersFromOrders(ordersToScan, prevCustomers);
+      const toAdd = findMissingCustomersFromOrders(ordersToScan, prevCustomers, (latestVendorsRef.current || vendors));
       let merged = toAdd.length > 0 ? [...prevCustomers, ...toAdd] : prevCustomers;
       try { const ap = latestAddressPatches(ordersToScan, merged); if (Object.keys(ap).length) merged = merged.map((c) => c && ap[c.id] ? __spreadValues(__spreadValues({}, c), ap[c.id]) : c); } catch (e) {}
       const patches = syncCustomerAddressNotes(ordersToScan, merged);
@@ -19695,7 +19868,7 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
     } catch (e) {}
   }
   function backfillMissingCustomers() {
-    const toAdd = findMissingCustomersFromOrders(orders, customers);
+    const toAdd = findMissingCustomersFromOrders(orders, customers, vendors);
     const merged = toAdd.length > 0 ? [...customers, ...toAdd] : customers;
     const patches = syncCustomerAddressNotes(orders, merged);
     const patchCount = Object.keys(patches).length;
@@ -20861,7 +21034,7 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
         });
       });
       setOrders((prev) => [...newOrders, ...prev]);
-      const missingCustomers = findMissingCustomersFromOrders(newOrders, customers);
+      const missingCustomers = findMissingCustomersFromOrders(newOrders, customers, vendors);
       const ambiguousCustomers = scanAmbiguousNewEntries(missingCustomers, customers).map((x) => __spreadProps(__spreadValues({}, x), { type: "customer" }));
       registerNewCustomersFromOrders(newOrders);
       const bizOrders = newOrders.filter((o) => o.isBusiness);
@@ -20962,7 +21135,9 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
     }
   }
   function exportCourierPickupExcel(courierName) {
-    const targets = orders.filter((o) => o.status === "ready");
+    const directN = orders.filter((o) => o.status === "ready" && orderIsDirect(o, vendors)).length;
+    const targets = orders.filter((o) => o.status === "ready" && !orderIsDirect(o, vendors)); // v308: 직접 배달은 택배 접수 파일에서 뺌
+    if (directN) { try { fireToast(`\u{1F69A} \uC9C1\uC811 \uBC30\uB2EC ${directN}\uAC74\uC740 \uD0DD\uBC30 \uC811\uC218 \uD30C\uC77C\uC5D0\uC11C \uB0C8\uC5B4\uC694`); } catch (e) {} }
     if (targets.length === 0) {
       fireToast("\uBC1C\uC1A1\uC900\uBE44 \uC0C1\uD0DC\uC778 \uC8FC\uBB38\uC774 \uC5C6\uC5B4\uC694");
       return;
@@ -21751,7 +21926,8 @@ ${r.message}`).join("\n\n\u2015\u2015\u2015\n\n");
         updateOrder,
         deleteOrder,
         askConfirm,
-        couriers
+        couriers,
+        vendors
       }
     ), tab === "new" && /* @__PURE__ */ React.createElement(
       NewOrderTab,
@@ -21798,6 +21974,7 @@ ${r.message}`).join("\n\n\u2015\u2015\u2015\n\n");
     ), (tab === "customers" || tab === "vendorhub" || tab === "vendors") && React.createElement(PartySwitch, { tab, setTab }), tab === "customers" && /* @__PURE__ */ React.createElement(
       CustomersTab,
       {
+        addVendorFromCustomerForm: (v) => addVendor(cleanVendorForm(v)),
         onMoveToVendor: moveCustomerToVendor,
         customers,
         newCustomer,
@@ -21818,7 +21995,9 @@ ${r.message}`).join("\n\n\u2015\u2015\u2015\n\n");
         onOpenDataCheck: () => setDataCheckKind("customer"),
         removeInactiveCustomers,
         removeNoAddressCustomers,
-        cleanSafeNumberCustomers
+        cleanSafeNumberCustomers,
+        vendorDupes,
+        removeVendorDupes
       }
     ), tab === "subscriptions" && /* @__PURE__ */ React.createElement(
       SubscriptionsTab,
@@ -23021,7 +23200,7 @@ function AiBriefingCard({ brief, setTab }) {
 }
 function HomeTab({ appName, orders, counts, customerMap, productMap, orderTotal, exportBackup, importBackup, backupInputRef, fireToast, setTab, members, nickname, onSelectOrder, couriers, customerCount, vendorCount, overdueCount, pendingApprovalCount, isAdmin, accounts, newRegularCount, aiBrief, onSetSender, storageInfo, checkFirestoreQuota }) {
   const recentOrders = [...orders].sort((a, b) => a.createdAt < b.createdAt ? 1 : -1).slice(0, 5);
-  return /* @__PURE__ */ React.createElement("div", { style: { position: "relative" } }, /* @__PURE__ */ React.createElement("div", { style: { marginBottom: 16 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 18, fontWeight: 700, color: "#1B2430" } }, appName), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: "#5F5E5A", marginTop: 2 } }, nickname ? `${(accounts == null ? void 0 : accounts[nickname]) && accounts[nickname].displayName || nickname}\uB2D8 \uD658\uC601\uD569\uB2C8\uB2E4` : "\uC2E0\uC120\uD55C \uB18D\uC0B0\uBB3C\uC744 \uBBFF\uACE0 \uC8FC\uBB38\uD574 \uC8FC\uC138\uC694!")), aiBrief && /* @__PURE__ */ React.createElement(AiBriefingCard, { brief: aiBrief, setTab }), pendingApprovalCount > 0 && /* @__PURE__ */ React.createElement(
+  return /* @__PURE__ */ React.createElement("div", { style: { position: "relative" } }, /* @__PURE__ */ React.createElement("div", { style: { marginBottom: 16 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 18, fontWeight: 700, color: "#1B2430" } }, appName), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: "#5F5E5A", marginTop: 2 } }, nickname ? `${(accounts == null ? void 0 : accounts[nickname]) && accounts[nickname].displayName || nickname}\uB2D8 \uD658\uC601\uD569\uB2C8\uB2E4` : "\uC2E0\uC120\uD55C \uB18D\uC0B0\uBB3C\uC744 \uBBFF\uACE0 \uC8FC\uBB38\uD574 \uC8FC\uC138\uC694!")), null /* v309: AI 브리핑 홈에서 뺌 (조조 요청) */, pendingApprovalCount > 0 && /* @__PURE__ */ React.createElement(
     "button",
     {
       onClick: () => setTab("accounts"),
@@ -23042,7 +23221,7 @@ function HomeTab({ appName, orders, counts, customerMap, productMap, orderTotal,
     /* @__PURE__ */ React.createElement("span", { style: { fontSize: 20 } }, "\u23F3"),
     /* @__PURE__ */ React.createElement("span", { style: { flex: 1 } }, /* @__PURE__ */ React.createElement("span", { style: { display: "block", fontSize: 13, fontWeight: 700, color: "#993C1D" } }, "\uC811\uC18D \uC2B9\uC778 \uB300\uAE30 \uC911\uC778 \uC0AC\uB78C\uC774 ", pendingApprovalCount, "\uBA85 \uC788\uC5B4\uC694"), /* @__PURE__ */ React.createElement("span", { style: { display: "block", fontSize: 11, color: "#888780", marginTop: 2 } }, "\uB20C\uB7EC\uC11C \uC2B9\uC778\uD558\uAC70\uB098 \uAC70\uBD80\uD558\uC138\uC694")),
     /* @__PURE__ */ React.createElement("span", { style: { color: "#993C1D", fontSize: 16 } }, "\u203A")
-  ), newRegularCount > 0 && /* @__PURE__ */ React.createElement(
+  ), false /* v309: 단골 후보 안내 홈에서 뺌 */ && newRegularCount > 0 && /* @__PURE__ */ React.createElement(
     "button",
     {
       onClick: () => setTab("customers"),
@@ -23084,39 +23263,26 @@ function HomeTab({ appName, orders, counts, customerMap, productMap, orderTotal,
     /* @__PURE__ */ React.createElement("span", { style: { fontSize: 20 } }, "\u{1F69A}\u26A0\uFE0F"),
     /* @__PURE__ */ React.createElement("span", { style: { flex: 1 } }, /* @__PURE__ */ React.createElement("span", { style: { display: "block", fontSize: 13, fontWeight: 700, color: "#A32D2D" } }, "\uB3C4\uCC29 \uD655\uC778\uC774 \uD544\uC694\uD55C \uBC30\uC1A1\uC774 ", overdueCount, "\uAC74 \uC788\uC5B4\uC694"), /* @__PURE__ */ React.createElement("span", { style: { display: "block", fontSize: 11, color: "#888780", marginTop: 2 } }, "\uBC1C\uC1A1 \uD6C4 \uC815\uC0C1 \uB3C4\uCC29\uC77C\uC774 \uC9C0\uB0AC\uB294\uB370 \uC544\uC9C1 \uD655\uC778 \uC548 \uB410\uC5B4\uC694. \uB20C\uB7EC\uC11C \uD655\uC778\uD558\uC138\uC694")),
     /* @__PURE__ */ React.createElement("span", { style: { color: "#A32D2D", fontSize: 16 } }, "\u203A")
-  ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 13, fontWeight: 700, color: "#1B2430", marginBottom: 8 } }, "\uC8FC\uBB38 \uD604\uD669 (\uC804\uCCB4)"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8, marginBottom: 18 } }, /* @__PURE__ */ React.createElement(HomeStatTile, { label: "\uC785\uAE08\uB300\uAE30", value: counts.waiting, color: "#993C1D", bg: "#FAECE7", onClick: () => setTab("orders") }), /* @__PURE__ */ React.createElement(HomeStatTile, { label: "\uACB0\uC81C\uC644\uB8CC", value: counts.pending, color: "#854F0B", bg: "#FAEEDA", onClick: () => setTab("orders") }), /* @__PURE__ */ React.createElement(HomeStatTile, { label: "\uBC1C\uC1A1\uC900\uBE44", value: counts.ready, color: "#185FA5", bg: "#E6F1FB", onClick: () => setTab("orders") }), /* @__PURE__ */ React.createElement(HomeStatTile, { label: "\uBC1C\uC1A1\uC644\uB8CC", value: counts.shipped, color: "#27500A", bg: "#EAF3DE", onClick: () => setTab("orders") }), /* @__PURE__ */ React.createElement(HomeStatTile, { label: "\uACE0\uAC1D\uC218", value: customerCount, color: "#6B4EA6", bg: "#EFE9F7", onClick: () => setTab("customers") }), /* @__PURE__ */ React.createElement(HomeStatTile, { label: "\uC5C5\uCCB4\uC218", value: vendorCount, color: "#0F7B7B", bg: "#E3F3F3", onClick: () => setTab("vendorhub") })), storageInfo && storageInfo.pct >= 70 && /* @__PURE__ */ React.createElement("div", {
-  onClick: checkFirestoreQuota,
-  style: { background: "#fff", border: "1px solid #E2E4DD", borderRadius: 12, padding: "12px 14px", marginBottom: 16, cursor: "pointer" }
-},
-  /* 헤더 */
-  /* @__PURE__ */ React.createElement("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 } },
-    /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, fontWeight: 700, color: "#1B2430" } }, "\uD83D\uDCCA Firebase \uC800\uC7A5 \uC6A9\uB7C9"),
-    /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, fontWeight: 700, color: storageInfo.pct >= 95 ? "#D14343" : storageInfo.pct >= 85 ? "#E8A020" : "#2F6F4E" } },
-      `${storageInfo.totalMB}MB / 1,024MB (${storageInfo.pct}%)`
+  ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 13, fontWeight: 700, color: "#1B2430", marginBottom: 8 } }, "\uC8FC\uBB38 \uD604\uD669 (\uC804\uCCB4)"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8, marginBottom: 18 } }, /* @__PURE__ */ React.createElement(HomeStatTile, { label: "\uC785\uAE08\uB300\uAE30", value: counts.waiting, color: "#993C1D", bg: "#FAECE7", onClick: () => setTab("orders") }), /* @__PURE__ */ React.createElement(HomeStatTile, { label: "\uACB0\uC81C\uC644\uB8CC", value: counts.pending, color: "#854F0B", bg: "#FAEEDA", onClick: () => setTab("orders") }), /* @__PURE__ */ React.createElement(HomeStatTile, { label: "\uBC1C\uC1A1\uC900\uBE44", value: counts.ready, color: "#185FA5", bg: "#E6F1FB", onClick: () => setTab("orders") }), /* @__PURE__ */ React.createElement(HomeStatTile, { label: "\uBC1C\uC1A1\uC644\uB8CC", value: counts.shipped, color: "#27500A", bg: "#EAF3DE", onClick: () => setTab("orders") }), /* @__PURE__ */ React.createElement(HomeStatTile, { label: "\uACE0\uAC1D\uC218", value: customerCount, color: "#6B4EA6", bg: "#EFE9F7", onClick: () => setTab("customers") }), /* @__PURE__ */ React.createElement(HomeStatTile, { label: "\uC5C5\uCCB4\uC218", value: vendorCount, color: "#0F7B7B", bg: "#E3F3F3", onClick: () => setTab("vendorhub") })), storageInfo && /* @__PURE__ */ React.createElement("div", {
+    onClick: checkFirestoreQuota,
+    // v309: 용량 표시를 얇은 한 줄로
+    style: { display: "flex", alignItems: "center", gap: 6, background: "#fff", border: "1px solid #E2E4DD", borderRadius: 8, padding: "3px 10px", marginBottom: 8, cursor: "pointer" }
+  },
+    /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10, fontWeight: 700, color: "#888780", whiteSpace: "nowrap" } }, "\uD83D\uDCCA \uC6A9\uB7C9"),
+    /* @__PURE__ */ React.createElement("div", { style: { flex: 1, height: 4, background: "#F1F2EC", borderRadius: 2, overflow: "hidden" } },
+      /* @__PURE__ */ React.createElement("div", { style: {
+        height: "100%",
+        width: `${storageInfo.pct}%`,
+        minWidth: storageInfo.pct > 0 ? 3 : 0,
+        background: storageInfo.pct >= 95 ? "#D14343" : storageInfo.pct >= 85 ? "#E8A020" : "#2F6F4E",
+        borderRadius: 2,
+        transition: "width 0.5s"
+      } })
+    ),
+    /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10, fontWeight: 700, whiteSpace: "nowrap", color: storageInfo.pct >= 95 ? "#D14343" : storageInfo.pct >= 85 ? "#E8A020" : "#2F6F4E" } },
+      `${storageInfo.totalMB}MB (${storageInfo.pct}%)`
     )
   ),
-  /* 용량 바 */
-  /* @__PURE__ */ React.createElement("div", { style: { height: 8, background: "#F1F2EC", borderRadius: 4, overflow: "hidden", marginBottom: 8 } },
-    /* @__PURE__ */ React.createElement("div", { style: {
-      height: "100%",
-      width: `${storageInfo.pct}%`,
-      background: storageInfo.pct >= 95 ? "#D14343" : storageInfo.pct >= 85 ? "#E8A020" : "#2F6F4E",
-      borderRadius: 4,
-      transition: "width 0.5s ease"
-    } })
-  ),
-  /* 항목별 표시 */
-  /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
-    storageInfo.items.map((item) =>
-      /* @__PURE__ */ React.createElement("div", { key: item.label, style: { fontSize: 11, color: "#5F5E5A" } },
-        `${item.label} ${item.count.toLocaleString()}\uAC74 (${item.mb}MB)`
-      )
-    )
-  ),
-  storageInfo.pct >= 85 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 6, fontSize: 11, color: storageInfo.pct >= 95 ? "#D14343" : "#E8A020", fontWeight: 700 } },
-    storageInfo.pct >= 95 ? "\uD83D\uDEA8 \uC6A9\uB7C9 \uCD08\uACFC! \uC5C5\uCCB4 \uD0ED\uC5D0\uC11C \uC870\uCE58\uD558\uC138\uC694" : "\u26A0\uFE0F \uC6A9\uB7C9 \uBD80\uC871 \uC608\uC0C1 \u2014 1\uB144 \uBBF8\uC8FC\uBB38 \uACE0\uAC1D \uC0AD\uC81C\uB97C \uAD8C\uC7A5\uD569\uB2C8\uB2E4"
-  )
-),
 /* @__PURE__ */ React.createElement("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 13, fontWeight: 700, color: "#1B2430" } }, "\uCD5C\uADFC \uC8FC\uBB38"), /* @__PURE__ */ React.createElement("button", { onClick: () => setTab("orders"), style: { border: "none", background: "none", color: "#185FA5", fontSize: 12, fontWeight: 700, cursor: "pointer" } }, "\uB354\uBCF4\uAE30 \u203A")), recentOrders.length === 0 ? /* @__PURE__ */ React.createElement("div", { style: { background: "#fff", border: "1px solid #E2E4DD", borderRadius: 12, padding: "28px 0", textAlign: "center", color: "#888780", fontSize: 13, marginBottom: 18 } }, "\uC544\uC9C1 \uB4F1\uB85D\uB41C \uC8FC\uBB38\uC774 \uC5C6\uC5B4\uC694.") : /* @__PURE__ */ React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 8, marginBottom: 18 } }, recentOrders.map((o) => {
     var _a;
     const c = customerMap[o.customerId];
@@ -24693,7 +24859,7 @@ function VendorsTab({ onMoveToCustomer, vendors, orders, addVendor, addVendorsMu
   mergeDuplicateVendors && /* @__PURE__ */ React.createElement("button", { onClick: mergeDuplicateVendors, style: { width: "100%", padding: "10px 0", borderRadius: 8, border: "1px solid #854F0B", background: "#fff", color: "#854F0B", fontWeight: 700, fontSize: 12.5, cursor: "pointer", marginBottom: 8 } }, "\uD83E\uDDF9 \uC911\uBCF5 \uC5C5\uCCB4 \uC815\uB9AC (\uAC19\uC740 \uACF3 \uD569\uCE58\uAE30)"),
   removeInactiveVendors && /* @__PURE__ */ React.createElement("button", { onClick: removeInactiveVendors, style: { width: "100%", padding: "10px 0", borderRadius: 8, border: "1px solid #A32D2D", background: "#fff", color: "#A32D2D", fontWeight: 700, fontSize: 12.5, cursor: "pointer", marginBottom: 8 } }, "\uD83D\uDDD1\uFE0F 1\uB144 \uBBF8\uAC70\uB798 \uC5C5\uCCB4 \uC0AD\uC81C"),
   checkFirestoreQuota && /* @__PURE__ */ React.createElement("button", { onClick: checkFirestoreQuota, style: { width: "100%", padding: "10px 0", borderRadius: 8, border: "1px solid #185FA5", background: "#fff", color: "#185FA5", fontWeight: 700, fontSize: 12.5, cursor: "pointer", marginBottom: 16 } }, "\uD83D\uDCCA Firebase \uC800\uC7A5 \uC6A9\uB7C9 \uD655\uC778"),
-  /* @__PURE__ */ React.createElement("div", { style: { background: "#fff", border: "1px solid #E2E4DD", borderRadius: 10, padding: 12, marginBottom: 16 } }, /* @__PURE__ */ React.createElement("input", { placeholder: "\uC5C5\uCCB4\uBA85", value: form.name, onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { name: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 8 }) }), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, marginBottom: 8 } }, /* @__PURE__ */ React.createElement("input", { placeholder: "\uC0AC\uC5C5\uC790\uBC88\uD638", value: form.bizNo, onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { bizNo: e.target.value })), style: inputStyle() }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uB300\uD45C\uC790", value: form.ceo, onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { ceo: e.target.value })), style: inputStyle() })), /* @__PURE__ */ React.createElement("input", { placeholder: "\uC804\uD654\uBC88\uD638", value: form.phone, onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { phone: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 8 }) }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uB2F4\uB2F9\uC790 \uC774\uBA54\uC77C (\uACC4\uC0B0\uC11C\xB7\uAC70\uB798\uBA85\uC138\uC11C \uBC1C\uC1A1\uC6A9)", type: "email", value: form.email, onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { email: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 8 }) }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uC8FC\uC18C", value: form.address, onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { address: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 8 }) }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uBA54\uBAA8", value: form.memo, onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { memo: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 10 }) }), /* @__PURE__ */ React.createElement("label", { style: { display: "block", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: "#5F5E5A", fontWeight: 700 } }, "\uC0AC\uC5C5\uC790\uB4F1\uB85D\uC99D \uC0AC\uBCF8 (\uC0AC\uC9C4) \u2014 \uC62C\uB9AC\uBA74 \uB0B4\uC6A9\uC744 \uC790\uB3D9 \uC778\uC2DD\uD574 \uCC44\uC6CC\uC918\uC694"), form.bizLicense ? /* @__PURE__ */ React.createElement("div", { style: { marginTop: 6, position: "relative", display: "inline-block" } }, /* @__PURE__ */ React.createElement("img", { src: form.bizLicense, alt: "\uC0AC\uC5C5\uC790\uB4F1\uB85D\uC99D", style: { width: "100%", maxWidth: 220, borderRadius: 8, border: "1px solid #E2E4DD" } }), /* @__PURE__ */ React.createElement("button", { onClick: (e) => {
+  /* @__PURE__ */ React.createElement("div", { style: { background: "#fff", border: "1px solid #E2E4DD", borderRadius: 10, padding: 12, marginBottom: 16 } }, /* @__PURE__ */ React.createElement("input", { placeholder: "\uC5C5\uCCB4\uBA85", value: form.name, onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { name: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 8 }) }), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, marginBottom: 8 } }, /* @__PURE__ */ React.createElement("input", { placeholder: "\uC0AC\uC5C5\uC790\uBC88\uD638", value: form.bizNo, onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { bizNo: e.target.value })), style: inputStyle() }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uB300\uD45C\uC790", value: form.ceo, onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { ceo: e.target.value })), style: inputStyle() })), /* @__PURE__ */ React.createElement("input", { placeholder: "\uC804\uD654\uBC88\uD638", value: form.phone, onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { phone: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 8 }) }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uB2F4\uB2F9\uC790 \uC774\uBA54\uC77C (\uACC4\uC0B0\uC11C\xB7\uAC70\uB798\uBA85\uC138\uC11C \uBC1C\uC1A1\uC6A9)", type: "email", value: form.email, onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { email: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 8 }) }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uC8FC\uC18C", value: form.address, onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { address: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 8 }) }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uBA54\uBAA8", value: form.memo, onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { memo: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 10 }) }), (form.name || form.bizNo || form.phone || form.email || form.address) ? /* @__PURE__ */ React.createElement(VendorInfoCheck, { form }) : null, /* @__PURE__ */ React.createElement("label", { style: { display: "block", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: "#5F5E5A", fontWeight: 700 } }, "\uC0AC\uC5C5\uC790\uB4F1\uB85D\uC99D \uC0AC\uBCF8 (\uC0AC\uC9C4) \u2014 \uC62C\uB9AC\uBA74 \uB0B4\uC6A9\uC744 \uC790\uB3D9 \uC778\uC2DD\uD574 \uCC44\uC6CC\uC918\uC694"), form.bizLicense ? /* @__PURE__ */ React.createElement("div", { style: { marginTop: 6, position: "relative", display: "inline-block" } }, /* @__PURE__ */ React.createElement("img", { src: form.bizLicense, alt: "\uC0AC\uC5C5\uC790\uB4F1\uB85D\uC99D", style: { width: "100%", maxWidth: 220, borderRadius: 8, border: "1px solid #E2E4DD" } }), /* @__PURE__ */ React.createElement("button", { onClick: (e) => {
     e.preventDefault();
     setForm(__spreadProps(__spreadValues({}, form), { bizLicense: "" }));
   }, style: { position: "absolute", top: 4, right: 4, background: "rgba(0,0,0,0.6)", color: "#fff", border: "none", borderRadius: "50%", width: 24, height: 24, cursor: "pointer", fontSize: 13 } }, "\xD7")) : /* @__PURE__ */ React.createElement("div", { style: { marginTop: 6, padding: "12px 0", borderRadius: 8, border: "1px dashed #C0C2B8", textAlign: "center", color: "#5F5E5A", fontSize: 12, cursor: "pointer", background: "#FAFBF8" } }, "\u{1F4F7} \uC0AC\uC9C4 \uCD2C\uC601 / \uC568\uBC94\uC5D0\uC11C \uC120\uD0DD"), /* @__PURE__ */ React.createElement("input", { type: "file", accept: "image/*", onChange: handleLicenseUpload, style: { display: "none" } })), licenseOcrLoading && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: "#185FA5", background: "#E6F1FB", borderRadius: 8, padding: "8px 10px", marginBottom: 10, textAlign: "center" } }, "\u{1F50D} \uC0AC\uC5C5\uC790\uB4F1\uB85D\uC99D \uB0B4\uC6A9\uC744 \uC778\uC2DD\uD558\uB294 \uC911\uC774\uC5D0\uC694... (\uBA87 \uCD08 \uAC78\uB824\uC694)"), foundSites && foundSites.sites.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { background: "#FAFBF8", border: "1px solid #C0DD97", borderRadius: 8, padding: "10px 12px", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, fontWeight: 700, color: "#27500A", marginBottom: 6 } }, "\uC9C0\uC810 ", foundSites.sites.length, "\uAC1C\uB97C \uCC3E\uC558\uC5B4\uC694 (\uC0AC\uC5C5\uC790\uBC88\uD638 ", foundSites.bizNo, "). \uB4F1\uB85D\uD560 \uC9C0\uC810\uC744 \uC120\uD0DD\uD558\uC138\uC694."), foundSites.sites.map((s, i) => /* @__PURE__ */ React.createElement("label", { key: i, style: { display: "flex", alignItems: "flex-start", gap: 8, padding: "6px 0", borderTop: i > 0 ? "1px solid #E6EFE9" : "none", cursor: "pointer" } }, /* @__PURE__ */ React.createElement(
@@ -24717,7 +24883,7 @@ function VendorsTab({ onMoveToCustomer, vendors, orders, addVendor, addVendorsMu
     },
     "\uC120\uD0DD\uD55C \uC9C0\uC810 \uBAA8\uB450 \uC5C5\uCCB4\uB85C \uB4F1\uB85D"
   )), /* @__PURE__ */ React.createElement("button", { onClick: () => {
-    addVendor(form);
+    addVendor(cleanVendorForm(form));
     setForm({ name: "", bizNo: "", ceo: "", phone: "", email: "", address: "", memo: "", bizLicense: "" });
   }, style: addBtnStyle }, "\uC5C5\uCCB4 \uCD94\uAC00")), /* @__PURE__ */ React.createElement("input", { placeholder: "\uC5C5\uCCB4 \uAC80\uC0C9", value: q, onChange: (e) => setQ(e.target.value), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 10 }) }), list.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#5F5E5A", cursor: "pointer" } }, /* @__PURE__ */ React.createElement(
     "input",
@@ -24758,8 +24924,8 @@ function VendorRow({ vendor, orders, updateVendor, removeVendor, askConfirm, che
       .sort((a, b) => getDateStr(b).localeCompare(getDateStr(a)));
   }, [orders, vendor.id]);
   if (editing) {
-    return /* @__PURE__ */ React.createElement("div", { style: { background: "#fff", border: "1px solid #185FA5", borderRadius: 10, padding: 12 } }, /* @__PURE__ */ React.createElement("input", { placeholder: "\uC5C5\uCCB4\uBA85", value: form.name, onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { name: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 8 }) }), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, marginBottom: 8 } }, /* @__PURE__ */ React.createElement("input", { placeholder: "\uC0AC\uC5C5\uC790\uBC88\uD638", value: form.bizNo || "", onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { bizNo: e.target.value })), style: inputStyle() }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uB300\uD45C\uC790", value: form.ceo || "", onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { ceo: e.target.value })), style: inputStyle() })), /* @__PURE__ */ React.createElement("input", { placeholder: "\uC804\uD654\uBC88\uD638", value: form.phone || "", onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { phone: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 8 }) }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uB2F4\uB2F9\uC790 \uC774\uBA54\uC77C", type: "email", value: form.email || "", onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { email: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 8 }) }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uC8FC\uC18C", value: form.address || "", onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { address: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 8 }) }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uBA54\uBAA8", value: form.memo || "", onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { memo: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 10 }) }), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8 } }, /* @__PURE__ */ React.createElement("button", { onClick: () => setEditing(false), style: { flex: 1, padding: "8px 0", borderRadius: 8, border: "1px solid #D3D1C7", background: "#fff", color: "#5F5E5A", fontWeight: 700, fontSize: 12, cursor: "pointer" } }, "\uCDE8\uC18C"), /* @__PURE__ */ React.createElement("button", { onClick: () => {
-      updateVendor(vendor.id, form);
+    return /* @__PURE__ */ React.createElement("div", { style: { background: "#fff", border: "1px solid #185FA5", borderRadius: 10, padding: 12 } }, /* @__PURE__ */ React.createElement("input", { placeholder: "\uC5C5\uCCB4\uBA85", value: form.name, onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { name: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 8 }) }), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, marginBottom: 8 } }, /* @__PURE__ */ React.createElement("input", { placeholder: "\uC0AC\uC5C5\uC790\uBC88\uD638", value: form.bizNo || "", onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { bizNo: e.target.value })), style: inputStyle() }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uB300\uD45C\uC790", value: form.ceo || "", onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { ceo: e.target.value })), style: inputStyle() })), /* @__PURE__ */ React.createElement("input", { placeholder: "\uC804\uD654\uBC88\uD638", value: form.phone || "", onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { phone: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 8 }) }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uB2F4\uB2F9\uC790 \uC774\uBA54\uC77C", type: "email", value: form.email || "", onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { email: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 8 }) }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uC8FC\uC18C", value: form.address || "", onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { address: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 8 }) }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uBA54\uBAA8", value: form.memo || "", onChange: (e) => setForm(__spreadProps(__spreadValues({}, form), { memo: e.target.value })), style: __spreadProps(__spreadValues({}, inputStyle()), { marginBottom: 10 }) }), /* @__PURE__ */ React.createElement(VendorInfoCheck, { form }), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8 } }, /* @__PURE__ */ React.createElement("button", { onClick: () => setEditing(false), style: { flex: 1, padding: "8px 0", borderRadius: 8, border: "1px solid #D3D1C7", background: "#fff", color: "#5F5E5A", fontWeight: 700, fontSize: 12, cursor: "pointer" } }, "\uCDE8\uC18C"), /* @__PURE__ */ React.createElement("button", { onClick: () => {
+      updateVendor(vendor.id, cleanVendorForm(form));
       setEditing(false);
     }, style: { flex: 2, padding: "8px 0", borderRadius: 8, border: "none", background: "#2F6F4E", color: "#fff", fontWeight: 700, fontSize: 12, cursor: "pointer" } }, "\uC800\uC7A5")));
   }
@@ -24770,8 +24936,14 @@ function VendorRow({ vendor, orders, updateVendor, removeVendor, askConfirm, che
         /* @__PURE__ */ React.createElement("div", null,
           /* @__PURE__ */ React.createElement("div", { style: { fontWeight: 700, fontSize: 13 } }, vendor.name, " ", /* @__PURE__ */ React.createElement("span", { style: { fontWeight: 400, color: "#888780", fontSize: 11 } }, "\xB7 \uC8FC\uBB38 ", orderCount, "\uAC74")),
           /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: "#5F5E5A" } }, vendor.phone, vendor.address ? ` \xB7 ${vendor.address}` : ""),
+          /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 4, marginTop: 5, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11, color: "#888780", marginRight: 2 } }, "\uBC30\uC1A1"), [["parcel", "\uD0DD\uBC30"], ["direct", "\uC9C1\uC811 \uBC30\uB2EC"], ["both", "\uB458 \uB2E4"]].map(([k, label]) => {
+            const cur = vendor.deliveryMode || "parcel";
+            const on = cur === k;
+            return /* @__PURE__ */ React.createElement("button", { key: k, onClick: () => { if (!on) updateVendor(vendor.id, { deliveryMode: k }); }, style: { padding: "2px 9px", borderRadius: 12, border: on ? "1px solid #2F6F4E" : "1px solid #D3D1C7", background: on ? "#2F6F4E" : "#fff", color: on ? "#fff" : "#5F5E5A", fontSize: 11, fontWeight: 700, cursor: "pointer" } }, label);
+          })),
           vendor.bizNo && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: "#888780" } }, "\uC0AC\uC5C5\uC790 ", vendor.bizNo, vendor.ceo ? ` \xB7 ${vendor.ceo}` : ""),
           vendor.email && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: "#185FA5" } }, "\u2709 ", vendor.email),
+          (() => { const iss = vendorInfoIssues(vendor); const miss = vendorMissing(vendor); if (!iss.length && !miss.length) return null; return /* @__PURE__ */ React.createElement("div", { onClick: () => { setForm(vendor); setEditing(true); }, style: { fontSize: 10.5, color: iss.length ? "#A32D2D" : "#8A5A00", marginTop: 3, cursor: "pointer" } }, iss.length ? "\u26A0 " + iss[0] : "\u2139\uFE0F 빠진 정보: " + miss.join(" \xB7 "), " (눌러서 채우기)"); })(),
           vendor.bizLicense && /* @__PURE__ */ React.createElement("a", { href: vendor.bizLicense, target: "_blank", rel: "noreferrer", style: { display: "inline-flex", alignItems: "center", gap: 4, marginTop: 4, fontSize: 11, color: "#185FA5", textDecoration: "none" } }, /* @__PURE__ */ React.createElement("img", { src: vendor.bizLicense, alt: "\uC0AC\uC5C5\uC790\uB4F1\uB85D\uC99D", style: { width: 32, height: 32, borderRadius: 4, objectFit: "cover", border: "1px solid #E2E4DD" } }), "\uC0AC\uC5C5\uC790\uB4F1\uB85D\uC99D \uBCF4\uAE30"))),
       /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10 } },
         /* @__PURE__ */ React.createElement("button", { onClick: () => { setForm(vendor); setEditing(true); }, style: { border: "none", background: "none", color: "#185FA5", fontSize: 12, fontWeight: 700, cursor: "pointer" } }, "\uC218\uC815"),
@@ -25024,7 +25196,8 @@ function OrdersTab({
       if (qNum.length >= 3 && phoneNS.includes(qNum)) return 300;
       return 100;
     };
-    const cs = (customers || []).filter(hit).map((c) => __spreadProps(__spreadValues({}, c), { _kind: "customer", _similar: !exactHit(c) }));
+    // v308: 업체 목록에 있는 사람(이윤정·맹순정 등)이 고객 목록에도 남아 있으면 검색에는 업체 하나만 보여 줌
+    const cs = (customers || []).filter(hit).filter((c) => !__isVendorParty(c.name, c.phone, vendors)).map((c) => __spreadProps(__spreadValues({}, c), { _kind: "customer", _similar: !exactHit(c) }));
     const vs = (vendors || []).filter(hit).map((v) => __spreadProps(__spreadValues({}, v), { _kind: "vendor", _similar: !exactHit(v) }));
     const sorted = [...vs, ...cs].map((x) => ({ x, s: score(x) - (x._similar ? 400 : 0) })).sort((a, b) => b.s - a.s || (a.x._kind === b.x._kind ? 0 : a.x._kind === "vendor" ? -1 : 1) || String(a.x.name || "").localeCompare(String(b.x.name || ""))).map((e) => e.x);
     const ex = sorted.filter((x) => !x._similar), si = sorted.filter((x) => x._similar);
@@ -25054,28 +25227,8 @@ function OrdersTab({
     "\uFF0B \uC0C8 \uC8FC\uBB38 \uC785\uB825"
   ),
 
-  storageInfo && /* @__PURE__ */ React.createElement("div", {
-    onClick: checkFirestoreQuota,
-    style: { background: "#fff", border: "1px solid #E2E4DD", borderRadius: 10, padding: "8px 12px", marginBottom: 10, cursor: "pointer" }
-  },
-    /* @__PURE__ */ React.createElement("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 5 } },
-      /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11, fontWeight: 700, color: "#5F5E5A" } }, "\uD83D\uDCCA Firebase \uC6A9\uB7C9"),
-      /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11, fontWeight: 800, color: storageInfo.pct >= 95 ? "#D14343" : storageInfo.pct >= 85 ? "#E8A020" : "#2F6F4E" } },
-        `${storageInfo.totalMB}MB / 1,024MB (${storageInfo.pct}%)`
-      )
-    ),
-    /* @__PURE__ */ React.createElement("div", { style: { height: 6, background: "#F1F2EC", borderRadius: 3, overflow: "hidden" } },
-      /* @__PURE__ */ React.createElement("div", { style: {
-        height: "100%",
-        width: `${storageInfo.pct}%`,
-        minWidth: storageInfo.pct > 0 ? 4 : 0,
-        background: storageInfo.pct >= 95 ? "#D14343" : storageInfo.pct >= 85 ? "#E8A020" : "#2F6F4E",
-        borderRadius: 3,
-        transition: "width 0.5s"
-      } })
-    )
-  ),
-  /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: 6, marginBottom: 12 } }, /* @__PURE__ */ React.createElement(StatTile, { label: "\uC785\uAE08\uB300\uAE30", value: counts.waiting, color: "#993C1D", bg: "#FAECE7", active: statusFilter === "waiting", onClick: () => setStatusFilter(statusFilter === "waiting" ? "all" : "waiting") }), /* @__PURE__ */ React.createElement(StatTile, { label: "\uACB0\uC81C\uC644\uB8CC", value: counts.pending, color: "#854F0B", bg: "#FAEEDA", active: statusFilter === "pending", onClick: () => setStatusFilter(statusFilter === "pending" ? "all" : "pending") }), /* @__PURE__ */ React.createElement(StatTile, { label: "\uBC1C\uC1A1\uC900\uBE44", value: counts.ready, color: "#185FA5", bg: "#E6F1FB", active: statusFilter === "ready", onClick: () => setStatusFilter(statusFilter === "ready" ? "all" : "ready") }), /* @__PURE__ */ React.createElement(StatTile, { label: "\uBC1C\uC1A1\uC644\uB8CC", value: counts.shipped, color: "#27500A", bg: "#EAF3DE", active: statusFilter === "shipped", onClick: () => setStatusFilter(statusFilter === "shipped" ? "all" : "shipped") }), /* @__PURE__ */ React.createElement(StatTile, { label: "\uC804\uCCB4\uC8FC\uBB38", value: counts.all, color: "#5F5E5A", bg: "#EDEEE8", active: statusFilter === "all", onClick: () => setStatusFilter("all") })), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, background: "#fff", border: "1px solid #E2E4DD", borderRadius: 10, padding: "8px 12px", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("span", { style: { color: "#888780" } }, "\u{1F50D}"), /* @__PURE__ */ React.createElement(
+  /* v309: 용량 표시는 홈 화면으로 옮김 */
+  /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 4, marginBottom: 10 } }, /* @__PURE__ */ React.createElement(StatTile, { label: "\uC785\uAE08\uB300\uAE30", value: counts.waiting, color: "#993C1D", bg: "#FAECE7", active: statusFilter === "waiting", onClick: () => setStatusFilter("waiting") }), /* @__PURE__ */ React.createElement(StatTile, { label: "\uACB0\uC81C\uC644\uB8CC", value: counts.pending, color: "#854F0B", bg: "#FAEEDA", active: statusFilter === "pending", onClick: () => setStatusFilter("pending") }), /* @__PURE__ */ React.createElement(StatTile, { label: "\uBC1C\uC1A1\uC900\uBE44", value: counts.ready, color: "#185FA5", bg: "#E6F1FB", active: statusFilter === "ready", onClick: () => setStatusFilter("ready") }), /* @__PURE__ */ React.createElement(StatTile, { label: "\uBC1C\uC1A1\uC644\uB8CC", value: counts.shipped, color: "#27500A", bg: "#EAF3DE", active: statusFilter === "shipped", onClick: () => setStatusFilter("shipped") }), /* @__PURE__ */ React.createElement(StatTile, { label: "\uC804\uCCB4\uC8FC\uBB38", value: counts.all, color: "#5F5E5A", bg: "#EDEEE8", active: statusFilter === "all", onClick: () => setStatusFilter("all") })), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, background: "#fff", border: "1px solid #E2E4DD", borderRadius: 10, padding: "8px 12px", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("span", { style: { color: "#888780" } }, "\u{1F50D}"), /* @__PURE__ */ React.createElement(
     "input",
     {
       value: searchQuery,
@@ -25179,7 +25332,7 @@ function OrdersTab({
               cursor: "pointer"
             }
           },
-          o.invoiceNo ? `${o.courier || "\uD0DD\uBC30"} ${o.invoiceNo}` : "\uC1A1\uC7A5\uBC88\uD638 \uC785\uB825"
+          orderIsDirect(o, vendors) ? "\u{1F69A} \uC9C1\uC811 \uBC30\uB2EC" : o.invoiceNo ? `${o.courier || "\uD0DD\uBC30"} ${o.invoiceNo}` : "\uC1A1\uC7A5\uBC88\uD638 \uC785\uB825"
         ), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10.5, fontWeight: 700, color: st.color, background: st.bg, padding: "2px 8px", borderRadius: 20 } }, st.label)));
       })), multi && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", justifyContent: "flex-end", marginTop: 8, paddingTop: 7, borderTop: "1px solid #E2E4DD" } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: "#5F5E5A" } }, "\uCD1D \uC8FC\uBB38\uAE08\uC561\xA0"), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12.5, fontWeight: 700, color: "#1B2430" } }, won(groupTotal)))));
     });
@@ -25199,14 +25352,15 @@ function StatTile({ label, value, color, bg, active, onClick }) {
       style: {
         background: bg,
         border: active ? `1.5px solid ${color}` : "1px solid transparent",
-        borderRadius: 10,
-        padding: "8px 4px",
+        borderRadius: 9,
+        padding: "6px 1px",
         textAlign: "center",
-        cursor: "pointer"
+        cursor: "pointer",
+        minWidth: 0
       }
     },
-    /* @__PURE__ */ React.createElement("div", { style: { fontSize: 10.5, fontWeight: 700, color } }, label),
-    /* @__PURE__ */ React.createElement("div", { style: { fontSize: 17, fontWeight: 700, color, marginTop: 2 } }, value)
+    /* @__PURE__ */ React.createElement("div", { style: { fontSize: 10, fontWeight: 700, color, whiteSpace: "nowrap", letterSpacing: -0.3 } }, label),
+    /* @__PURE__ */ React.createElement("div", { style: { fontSize: 15, fontWeight: 700, color, marginTop: 1 } }, value)
   );
 }
 const selectStyle = {
@@ -26237,7 +26391,7 @@ function InvoicePreview({ preview, toggleRow, onApply, onCancel }) {
   const checkedCount = preview.rows.filter((r) => r.checked).length;
   return /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("h1", { style: { fontSize: 19, fontWeight: 700, margin: "2px 0 8px", letterSpacing: "-0.02em" } }, "\uC1A1\uC7A5\uBC88\uD638 \uC801\uC6A9 \uD655\uC778"), /* @__PURE__ */ React.createElement("p", { style: { fontSize: 12, color: "#5F5E5A", margin: "0 0 14px" } }, "\uD30C\uC77C\uC5D0\uC11C \uC778\uC2DD\uD55C ", preview.rows.length, "\uAC74\uC785\uB2C8\uB2E4. \uC801\uC6A9\uD560 \uD56D\uBAA9\uC744 \uC120\uD0DD\uD558\uC138\uC694. \uC801\uC6A9\uD558\uBA74 \uBC1C\uC1A1\uC644\uB8CC\uB85C \uBC14\uB00C\uACE0 \uBC1C\uC1A1 \uC548\uB0B4 \uBB38\uC790\uAC00 \uB098\uAC11\uB2C8\uB2E4."), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 8, marginBottom: 16 } }, preview.rows.map((r) => /* @__PURE__ */ React.createElement("label", { key: r.orderId, style: { display: "flex", alignItems: "center", gap: 10, background: "#fff", border: "1px solid #E2E4DD", borderRadius: 10, padding: "10px 12px", cursor: "pointer" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: r.checked, onChange: () => toggleRow(r.orderId) }), /* @__PURE__ */ React.createElement("div", { style: { flex: 1 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 13, fontWeight: 700 } }, r.name, " ", /* @__PURE__ */ React.createElement("span", { style: { fontWeight: 400, color: "#888780", fontSize: 11 } }, "\xB7 ", r.orderId)), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: "#5F5E5A" } }, "\uC1A1\uC7A5\uBC88\uD638 ", r.invoiceLabel || r.invoiceNo))))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8 } }, /* @__PURE__ */ React.createElement("button", { onClick: onCancel, style: { flex: 1, padding: "12px 0", borderRadius: 10, border: "1px solid #D3D1C7", background: "#fff", color: "#5F5E5A", fontWeight: 700, fontSize: 13, cursor: "pointer" } }, "\uCDE8\uC18C"), /* @__PURE__ */ React.createElement("button", { onClick: onApply, style: { flex: 2, padding: "12px 0", borderRadius: 10, border: "none", background: "#2F6F4E", color: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer" } }, "\uC120\uD0DD ", checkedCount, "\uAC74 \uBC1C\uC1A1\uC644\uB8CC \uCC98\uB9AC")));
 }
-function OrderDetail({ order, customer, productMap, products, total, onBack, setOrderStatus, updateOrder, deleteOrder, askConfirm, couriers }) {
+function OrderDetail({ order, customer, productMap, products, total, onBack, setOrderStatus, updateOrder, deleteOrder, askConfirm, couriers, vendors }) {
   var _a, _b;
   const st = STATUS[order.status] || STATUS.pending;
   const recipient = order.recipient || (customer ? { name: customer.name, phone: customer.phone, address: customer.address, postalCode: customer.postalCode } : {});
@@ -26366,7 +26520,10 @@ function OrderDetail({ order, customer, productMap, products, total, onBack, set
     return /* @__PURE__ */ React.createElement("div", { style: { background: "#F4F8F5", border: "1px solid #D7E6DC", borderRadius: 10, padding: "10px 12px", margin: "8px 0" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, fontWeight: 700, color: "#2F6F4E" } }, "\u{1F4E6} \uBC1C\uC1A1 \uBC15\uC2A4 ", boxes.length, "\uAC1C \xB7 \uC1A1\uC7A5 ", boxes.length, "\uAC1C", isManual ? /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10, fontWeight: 700, color: "#185FA5", background: "#E6F1FB", padding: "1px 6px", borderRadius: 6, marginLeft: 6 } }, "\uC218\uB3D9") : null), /* @__PURE__ */ React.createElement("button", { onClick: openBoxEdit, style: { border: "1px solid #2F6F4E", background: "#fff", color: "#2F6F4E", fontSize: 11.5, fontWeight: 700, borderRadius: 7, padding: "4px 10px", cursor: "pointer" } }, "\uBB36\uC74C \uC218\uC815")), boxes.map((b, i) => /* @__PURE__ */ React.createElement("div", { key: i, style: { display: "flex", alignItems: "center", justifyContent: "space-between", padding: "7px 0", borderTop: i > 0 ? "1px solid #E6EFE9" : "none" } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 13, color: "#1B2430" } }, b.items.map((x) => `${x.name} X ${x.qty}\uAC1C`).join(", ")), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 6, flexShrink: 0, marginLeft: 8 } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10.5, color: "#888780" } }, "\uBD80\uD53C ", b.volume), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 16 } }, "\u{1F4E6}")))), isManual && /* @__PURE__ */ React.createElement("button", { onClick: () => {
       updateOrder(order.id, { manualBoxes: null });
     }, style: { marginTop: 8, border: "none", background: "none", color: "#888780", fontSize: 11, fontWeight: 700, cursor: "pointer", padding: 0, textDecoration: "underline" } }, "\uC790\uB3D9 \uBB36\uC74C\uC73C\uB85C \uB418\uB3CC\uB9AC\uAE30"));
-  })(), /* @__PURE__ */ React.createElement(FieldRow, { label: "\uBA54\uBAA8", value: order.memo || "-" }), /* @__PURE__ */ React.createElement(FieldRow, { label: "\uBC30\uC1A1\uBA54\uC2DC\uC9C0", value: order.deliveryMessage || "-" }), /* @__PURE__ */ React.createElement(FieldRow, { label: "\uC785\uAE08\uAE08\uC561", value: order.paymentAmount != null ? won(order.paymentAmount) : won(total) })), /* @__PURE__ */ React.createElement("div", { style: { marginBottom: 16 } }, /* @__PURE__ */ React.createElement("label", { style: { fontSize: 12, color: "#5F5E5A", fontWeight: 700 } }, "\uC1A1\uC7A5\uBC88\uD638"), /* @__PURE__ */ React.createElement(InvoiceQuickEdit, { order, updateOrder, couriers })), /* @__PURE__ */ React.createElement("div", { style: { borderTop: "1px dashed #D3D1C7", borderBottom: "1px dashed #D3D1C7", padding: "10px 0", margin: "0 0 14px" } }, order.isBundle ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, fontWeight: 700, color: "#185FA5", background: "#E6F1FB", display: "inline-block", padding: "2px 8px", borderRadius: 8, marginBottom: 8 } }, "\u{1F4E6} \uBB36\uC74C\uBC30\uC1A1") : null, (order.items || []).map((it, idx) => {
+  })(), order.vendorId && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 6, margin: "6px 0 8px" } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: "#888780", fontWeight: 700, minWidth: 60 } }, "\uBC30\uC1A1 \uBC29\uBC95"), [["parcel", "\u{1F4E6} \uD0DD\uBC30"], ["direct", "\u{1F69A} \uC9C1\uC811 \uBC30\uB2EC"]].map(([k, label]) => {
+    const on = (orderIsDirect(order, vendors) ? "direct" : "parcel") === k;
+    return /* @__PURE__ */ React.createElement("button", { key: k, onClick: () => { if (!on) updateOrder(order.id, { delivery: k }); }, style: { padding: "5px 12px", borderRadius: 14, border: on ? "1px solid #2F6F4E" : "1px solid #D3D1C7", background: on ? "#2F6F4E" : "#fff", color: on ? "#fff" : "#5F5E5A", fontSize: 12, fontWeight: 700, cursor: "pointer" } }, label);
+  })), /* @__PURE__ */ React.createElement(FieldRow, { label: "\uBA54\uBAA8", value: order.memo || "-" }), /* @__PURE__ */ React.createElement(FieldRow, { label: "\uBC30\uC1A1\uBA54\uC2DC\uC9C0", value: order.deliveryMessage || "-" }), /* @__PURE__ */ React.createElement(FieldRow, { label: "\uC785\uAE08\uAE08\uC561", value: order.paymentAmount != null ? won(order.paymentAmount) : won(total) })), /* @__PURE__ */ React.createElement("div", { style: { marginBottom: 16 } }, /* @__PURE__ */ React.createElement("label", { style: { fontSize: 12, color: "#5F5E5A", fontWeight: 700 } }, "\uC1A1\uC7A5\uBC88\uD638"), /* @__PURE__ */ React.createElement(InvoiceQuickEdit, { order, updateOrder, couriers })), /* @__PURE__ */ React.createElement("div", { style: { borderTop: "1px dashed #D3D1C7", borderBottom: "1px dashed #D3D1C7", padding: "10px 0", margin: "0 0 14px" } }, order.isBundle ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, fontWeight: 700, color: "#185FA5", background: "#E6F1FB", display: "inline-block", padding: "2px 8px", borderRadius: 8, marginBottom: 8 } }, "\u{1F4E6} \uBB36\uC74C\uBC30\uC1A1") : null, (order.items || []).map((it, idx) => {
     const p = productMap[it.productId];
     const dispName = p ? p.name : it.name || "\uC0C1\uD488";
     const dispPrice = effectiveItemPrice(it, p, order && order.isBusiness, order && order.vendorId);
@@ -27074,7 +27231,51 @@ function CustomerAvatar({ name }) {
   const idx = ((name == null ? void 0 : name.charCodeAt(0)) || 0) % AVATAR_COLORS.length;
   return /* @__PURE__ */ React.createElement("div", { style: { width: 38, height: 38, borderRadius: "50%", background: AVATAR_COLORS[idx], display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 14, fontWeight: 700, color: "#fff" } }, name ? name[0] : "?"));
 }
-function CustomersTab({ customers, newCustomer, setNewCustomer, addCustomer, removeCustomer, removeCustomersMulti, updateCustomer, orders, subscriptions, exportCustomersExcel, customerInputRef, handleCustomerUpload, askConfirm, backfillMissingCustomers, mergeDuplicateCustomers, tidyCustomerFormats, onOpenDataCheck, removeInactiveCustomers, removeNoAddressCustomers, cleanSafeNumberCustomers, onMoveToVendor }) {
+function AddCustomerLauncher({ newCustomer, setNewCustomer, addCustomer, customers, addVendor }) {
+  // v309: 고객 추가는 버튼을 누르면 새 창에서 (목록 화면은 깔끔하게)
+  const [open, setOpen] = useState(false);
+  const [kind, setKind] = useState("customer");
+  const [vx, setVx] = useState({ bizNo: "", ceo: "", email: "" });
+  const nc = newCustomer || { name: "", phone: "", address: "", memo: "" };
+  const upd = (k, v) => setNewCustomer(Object.assign({}, nc, { [k]: v }));
+  const dg = (x) => String(x || "").replace(/\D/g, "");
+  const same = dg(nc.phone).length >= 8 ? (customers || []).filter((c) => c && dg(c.phone) === dg(nc.phone)).slice(0, 3) : [];
+  const save = () => {
+    if (!String(nc.name || "").trim()) return;
+    if (kind === "vendor" && addVendor) {
+      addVendor({ name: nc.name, phone: nc.phone, address: nc.address, memo: nc.memo, bizNo: vx.bizNo, ceo: vx.ceo, email: vx.email, bizLicense: "" });
+      setNewCustomer({ name: "", phone: "", address: "", memo: "" });
+      setVx({ bizNo: "", ceo: "", email: "" });
+    } else addCustomer();
+    setOpen(false);
+  };
+  const field = (label, k, ph, type) => /* @__PURE__ */ React.createElement("label", { style: { display: "block", marginBottom: 12 } },
+    /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, fontWeight: 700, color: "#5F5E5A", marginBottom: 4 } }, label),
+    /* @__PURE__ */ React.createElement("input", { placeholder: ph, type: type || "text", value: nc[k] || "", onChange: (e) => upd(k, e.target.value), style: inputStyle() }));
+  return /* @__PURE__ */ React.createElement(React.Fragment, null,
+    /* @__PURE__ */ React.createElement("button", { onClick: () => setOpen(true), style: { width: "100%", padding: "12px 0", borderRadius: 10, border: "none", background: "#2F6F4E", color: "#fff", fontWeight: 700, fontSize: 14, cursor: "pointer", marginBottom: 16 } }, "＋ 새 고객 추가"),
+    open && /* @__PURE__ */ React.createElement("div", { style: { position: "fixed", inset: 0, zIndex: 10050, background: "#F7F8F4", display: "flex", flexDirection: "column" } },
+      /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, padding: "14px 16px", background: "#2F6F4E", color: "#fff" } },
+        /* @__PURE__ */ React.createElement("button", { onClick: () => setOpen(false), style: { border: "none", background: "none", color: "#fff", fontSize: 18, cursor: "pointer" } }, "←"),
+        /* @__PURE__ */ React.createElement("div", { style: { fontSize: 16, fontWeight: 700 } }, "새 고객 추가")),
+      /* @__PURE__ */ React.createElement("div", { style: { flex: 1, overflowY: "auto", padding: 16 } },
+        addVendor ? /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 14 } }, [["customer", "👤 일반 고객"], ["vendor", "🏢 업체"]].map(([k, lb]) => /* @__PURE__ */ React.createElement("button", { key: k, onClick: () => setKind(k), style: { flex: 1, padding: "10px 0", borderRadius: 10, border: kind === k ? "2px solid #2F6F4E" : "1px solid #D3D1C7", background: kind === k ? "#EAF5EC" : "#fff", color: kind === k ? "#2F6F4E" : "#5F5E5A", fontWeight: 700, fontSize: 13.5, cursor: "pointer" } }, lb))) : null,
+        field(kind === "vendor" ? "상호명 *" : "이름 *", "name", kind === "vendor" ? "예: 하레하레 둔곡점" : "예: 홍길동"),
+        kind === "vendor" ? /* @__PURE__ */ React.createElement(React.Fragment, null,
+          /* @__PURE__ */ React.createElement("label", { style: { display: "block", marginBottom: 12 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, fontWeight: 700, color: "#5F5E5A", marginBottom: 4 } }, "사업자등록번호"), /* @__PURE__ */ React.createElement("input", { placeholder: "000-00-00000", value: vx.bizNo, onChange: (e) => setVx(Object.assign({}, vx, { bizNo: e.target.value })), style: inputStyle() })),
+          /* @__PURE__ */ React.createElement("label", { style: { display: "block", marginBottom: 12 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, fontWeight: 700, color: "#5F5E5A", marginBottom: 4 } }, "대표자"), /* @__PURE__ */ React.createElement("input", { value: vx.ceo, onChange: (e) => setVx(Object.assign({}, vx, { ceo: e.target.value })), style: inputStyle() })),
+          /* @__PURE__ */ React.createElement("label", { style: { display: "block", marginBottom: 12 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, fontWeight: 700, color: "#5F5E5A", marginBottom: 4 } }, "계산서 이메일"), /* @__PURE__ */ React.createElement("input", { type: "email", placeholder: "abc@naver.com", value: vx.email, onChange: (e) => setVx(Object.assign({}, vx, { email: e.target.value })), style: inputStyle() }))) : null,
+        field("전화번호", "phone", "010-0000-0000", "tel"),
+        same.length ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: "#A32D2D", background: "#FCEEEE", borderRadius: 8, padding: "6px 10px", margin: "-6px 0 12px" } }, "⚠ 같은 전화번호 고객이 이미 있어요: ", same.map((c) => c.name).join(", ")) : null,
+        field("주소", "address", "시\xB7구\xB7동 번지까지"),
+        String(nc.address || "").trim() ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: "#185FA5", margin: "-6px 2px 12px" } }, "자동 입력된 우편번호: ", estimatePostalCode(nc.address)) : null,
+        field("메모", "memo", "예: 문 앞에 두기"),
+        kind === "vendor" ? /* @__PURE__ */ React.createElement(VendorInfoCheck, { form: { name: nc.name, phone: nc.phone, address: nc.address, bizNo: vx.bizNo, email: vx.email } }) : null),
+      /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, padding: "12px 16px 20px", background: "#fff", borderTop: "1px solid #E2E4DD" } },
+        /* @__PURE__ */ React.createElement("button", { onClick: () => setOpen(false), style: { flex: 1, padding: "12px 0", borderRadius: 10, border: "1px solid #D3D1C7", background: "#fff", color: "#5F5E5A", fontWeight: 700, fontSize: 14, cursor: "pointer" } }, "취소"),
+        /* @__PURE__ */ React.createElement("button", { onClick: save, disabled: !String(nc.name || "").trim(), style: { flex: 2, padding: "12px 0", borderRadius: 10, border: "none", background: String(nc.name || "").trim() ? "#2F6F4E" : "#B9C4BC", color: "#fff", fontWeight: 700, fontSize: 14, cursor: "pointer" } }, kind === "vendor" ? "업체로 저장" : "고객으로 저장"))));
+}
+function CustomersTab({ addVendorFromCustomerForm, customers, newCustomer, setNewCustomer, addCustomer, removeCustomer, removeCustomersMulti, updateCustomer, orders, subscriptions, exportCustomersExcel, customerInputRef, handleCustomerUpload, askConfirm, backfillMissingCustomers, mergeDuplicateCustomers, tidyCustomerFormats, onOpenDataCheck, removeInactiveCustomers, removeNoAddressCustomers, cleanSafeNumberCustomers, onMoveToVendor, vendorDupes, removeVendorDupes }) {
   const [searchQuery, setSearchQuery] = useState("");
   const [checkedIds, setCheckedIds] = useState(/* @__PURE__ */ new Set());
   function toggleChecked(id) {
@@ -27139,7 +27340,8 @@ function CustomersTab({ customers, newCustomer, setNewCustomer, addCustomer, rem
     var _a;
     return (_a = customerInputRef.current) == null ? void 0 : _a.click();
   }, style: toolBtnStyle("#185FA5") }, "\uC5C5\uB85C\uB4DC"), /* @__PURE__ */ React.createElement("input", { ref: customerInputRef, type: "file", accept: ".xlsx,.xls,.csv", multiple: true, onChange: handleCustomerUpload, style: { display: "none" } })), /* @__PURE__ */ React.createElement("button", { onClick: backfillMissingCustomers, style: { width: "100%", padding: "10px 0", borderRadius: 8, border: "1px solid #185FA5", background: "#fff", color: "#185FA5", fontWeight: 700, fontSize: 12.5, cursor: "pointer", marginBottom: 16 } }, "\uACFC\uAC70 \uC8FC\uBB38\uC5D0\uC11C \uBE60\uC9C4 \uACE0\uAC1D \uCC44\uC6B0\uAE30"), /* @__PURE__ */ React.createElement("button", { onClick: mergeDuplicateCustomers, style: { width: "100%", padding: "10px 0", borderRadius: 8, border: "1px solid #854F0B", background: "#fff", color: "#854F0B", fontWeight: 700, fontSize: 12.5, cursor: "pointer", marginBottom: 8 } }, "\uD83E\uDDF9 \uC911\uBCF5 \uACE0\uAC1D \uC815\uB9AC (\uAC19\uC740 \uBD84 \uD569\uCE58\uAE30)"), onOpenDataCheck && /* @__PURE__ */ React.createElement("button", { onClick: onOpenDataCheck, style: { width: "100%", padding: "11px 0", borderRadius: 8, border: "none", background: "#1B2430", color: "#fff", fontWeight: 800, fontSize: 13, cursor: "pointer", marginBottom: 8 } }, "🔍 고객·업체 정보 점검 (이상한 것 찾아 고치기·지우기)"), tidyCustomerFormats && /* @__PURE__ */ React.createElement("button", { onClick: tidyCustomerFormats, style: { width: "100%", padding: "10px 0", borderRadius: 8, border: "1px solid #2F6F4E", background: "#fff", color: "#2F6F4E", fontWeight: 700, fontSize: 12.5, cursor: "pointer", marginBottom: 8 } }, "✏️ 이름·전화번호 형식 정리 (김 민숙→김민숙, 하이픈 넣기)"),
-removeInactiveCustomers && /* @__PURE__ */ React.createElement("button", { onClick: removeInactiveCustomers, style: { width: "100%", padding: "10px 0", borderRadius: 8, border: "1px solid #A32D2D", background: "#fff", color: "#A32D2D", fontWeight: 700, fontSize: 12.5, cursor: "pointer", marginBottom: 16 } }, "\uD83D\uDDD1\uFE0F 1\uB144 \uBBF8\uC8FC\uBB38 \uACE0\uAC1D \uC0AD\uC81C"), removeNoAddressCustomers && React.createElement("button", { "data-clean": "noaddr", onClick: removeNoAddressCustomers, style: { width: "100%", padding: "10px 0", borderRadius: 8, border: "1px solid #A32D2D", background: "#fff", color: "#A32D2D", fontWeight: 700, fontSize: 12.5, cursor: "pointer", marginBottom: 8, marginTop: -8 } }, "🧹 주소 없는 고객 삭제 (가려진 주소 **** 포함)"), cleanSafeNumberCustomers && React.createElement("button", { "data-clean": "safe", onClick: cleanSafeNumberCustomers, style: { width: "100%", padding: "10px 0", borderRadius: 8, border: "1px solid #8B4A00", background: "#fff", color: "#8B4A00", fontWeight: 700, fontSize: 12.5, cursor: "pointer", marginBottom: 16 } }, "📵 안심번호(050 임시번호) 정리"), /* @__PURE__ */ React.createElement("p", { style: { fontSize: 11, color: "#888780", margin: "0 0 14px" } }, "\uC5D1\uC140\uC5D0\uB294 \uC774\uB984/\uC804\uD654\uBC88\uD638/\uC6B0\uD3B8\uBC88\uD638/\uC8FC\uC18C/\uBA54\uBAA8\uC640 \uD568\uAED8 \uC815\uAE30\uBC30\uC1A1 \uC5EC\uBD80\xB7\uC9C4\uD589\uD68C\uCC28\xB7\uB0A8\uC740\uD68C\uC218\uAC00 \uD3EC\uD568\uB3FC\uC694."), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 8, marginBottom: 16 } }, /* @__PURE__ */ React.createElement("input", { placeholder: "\uC774\uB984", value: newCustomer.name, onChange: (e) => setNewCustomer(__spreadProps(__spreadValues({}, newCustomer), { name: e.target.value })), style: inputStyle() }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uC804\uD654\uBC88\uD638", value: newCustomer.phone, onChange: (e) => setNewCustomer(__spreadProps(__spreadValues({}, newCustomer), { phone: e.target.value })), style: inputStyle() }), /* @__PURE__ */ React.createElement("input", { placeholder: "\uC8FC\uC18C", value: newCustomer.address, onChange: (e) => setNewCustomer(__spreadProps(__spreadValues({}, newCustomer), { address: e.target.value })), style: inputStyle() }), newCustomer.address.trim() && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: "#185FA5", padding: "0 2px" } }, "\uC790\uB3D9 \uC785\uB825\uB41C \uC6B0\uD3B8\uBC88\uD638: ", estimatePostalCode(newCustomer.address)), /* @__PURE__ */ React.createElement("input", { placeholder: "\uBA54\uBAA8", value: newCustomer.memo, onChange: (e) => setNewCustomer(__spreadProps(__spreadValues({}, newCustomer), { memo: e.target.value })), style: inputStyle() }), /* @__PURE__ */ React.createElement("button", { onClick: addCustomer, style: addBtnStyle }, "\uACE0\uAC1D \uCD94\uAC00")), /* @__PURE__ */ React.createElement(
+(vendorDupes && vendorDupes.length > 0 && removeVendorDupes) && /* @__PURE__ */ React.createElement("div", { style: { border: "1px solid #E8A33D", background: "#FFF7E8", borderRadius: 10, padding: "10px 12px", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 13, fontWeight: 700, color: "#8A5A00", marginBottom: 4 } }, `\u{1F3E2} \uC5C5\uCCB4 \uBAA9\uB85D\uC5D0\uB3C4 \uC788\uB294 \uACE0\uAC1D ${vendorDupes.length}\uBA85`), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: "#6B5A3A", marginBottom: 8, lineHeight: 1.5 } }, vendorDupes.slice(0, 8).map((c) => c.name).join(", ") + (vendorDupes.length > 8 ? ` \uC678 ${vendorDupes.length - 8}\uBA85` : "") + " \u2014 \uC8FC\uBB38\uC740 \uC5C5\uCCB4\uB85C\uB9CC \uAC80\uC0C9\uB3FC\uC694"), /* @__PURE__ */ React.createElement("button", { onClick: removeVendorDupes, style: { width: "100%", padding: "9px 0", borderRadius: 8, border: "none", background: "#C9831F", color: "#fff", fontWeight: 700, fontSize: 12.5, cursor: "pointer" } }, "\uACE0\uAC1D \uBAA9\uB85D\uC5D0\uC11C \uBE7C\uAE30 (\uC5C5\uCCB4 \uBAA9\uB85D\uC740 \uADF8\uB300\uB85C)")),
+removeInactiveCustomers && /* @__PURE__ */ React.createElement("button", { onClick: removeInactiveCustomers, style: { width: "100%", padding: "10px 0", borderRadius: 8, border: "1px solid #A32D2D", background: "#fff", color: "#A32D2D", fontWeight: 700, fontSize: 12.5, cursor: "pointer", marginBottom: 16 } }, "\uD83D\uDDD1\uFE0F 1\uB144 \uBBF8\uC8FC\uBB38 \uACE0\uAC1D \uC0AD\uC81C"), removeNoAddressCustomers && React.createElement("button", { "data-clean": "noaddr", onClick: removeNoAddressCustomers, style: { width: "100%", padding: "10px 0", borderRadius: 8, border: "1px solid #A32D2D", background: "#fff", color: "#A32D2D", fontWeight: 700, fontSize: 12.5, cursor: "pointer", marginBottom: 8, marginTop: -8 } }, "🧹 주소 없는 고객 삭제 (가려진 주소 **** 포함)"), cleanSafeNumberCustomers && React.createElement("button", { "data-clean": "safe", onClick: cleanSafeNumberCustomers, style: { width: "100%", padding: "10px 0", borderRadius: 8, border: "1px solid #8B4A00", background: "#fff", color: "#8B4A00", fontWeight: 700, fontSize: 12.5, cursor: "pointer", marginBottom: 16 } }, "📵 안심번호(050 임시번호) 정리"), /* @__PURE__ */ React.createElement("p", { style: { fontSize: 11, color: "#888780", margin: "0 0 14px" } }, "\uC5D1\uC140\uC5D0\uB294 \uC774\uB984/\uC804\uD654\uBC88\uD638/\uC6B0\uD3B8\uBC88\uD638/\uC8FC\uC18C/\uBA54\uBAA8\uC640 \uD568\uAED8 \uC815\uAE30\uBC30\uC1A1 \uC5EC\uBD80\xB7\uC9C4\uD589\uD68C\uCC28\xB7\uB0A8\uC740\uD68C\uC218\uAC00 \uD3EC\uD568\uB3FC\uC694."), /* @__PURE__ */ React.createElement(AddCustomerLauncher, { newCustomer, setNewCustomer, addCustomer, customers, addVendor: addVendorFromCustomerForm }), /* @__PURE__ */ React.createElement(
     "button",
     {
       onClick: () => setRegularOnly((v) => !v),
