@@ -20588,7 +20588,12 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
     submitOrder({ 0: boxes });
   }
   function orderToRow(o) {
-    return Object.fromEntries(orderTemplate.map((label) => [label, resolveOrderField(label, o)]));
+    const row = Object.fromEntries(orderTemplate.map((label) => [label, resolveOrderField(label, o)]));
+    // v311: 직접 배달 주문은 업체 이름·전화번호·상품·수량만 (주소·우편번호·택배 칸은 비움)
+    if (orderIsDirect(o, vendors)) {
+      Object.keys(row).forEach((k) => { if (/\uC8FC\uC18C|\uC6B0\uD3B8|\uBC15\uC2A4\uBD80\uD53C|\uC1A1\uC7A5|\uC6B4\uC1A1\uC7A5|\uD0DD\uBC30\uC0AC|\uBCF4\uB0B4\uB294|\uC8FC\uBB38\uC790/.test(k)) row[k] = ""; });
+    }
+    return row;
   }
   function getOrderBoxes(o) {
     if (validManualBoxes(o)) return o.manualBoxes;
@@ -21085,9 +21090,9 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
     // v299: 맨 끝에 '구분 (일반 /업체)' 칸 추가 + 주문목록은 색 구분 위해 .xlsx 유지
     const GB = "\uAD6C\uBD84 (\uC77C\uBC18 /\uC5C5\uCCB4)";
     const cols1 = (orderTemplate || []).includes(GB) ? orderTemplate : [...(orderTemplate || []), GB];
-    rows.forEach((r, i) => { r[GB] = isBizFn(expanded[i]) ? "\uC5C5\uCCB4" : "\uC77C\uBC18"; });
+    rows.forEach((r, i) => { r[GB] = orderIsDirect(expanded[i], vendors) ? "\uC9C1\uC811\uBC30\uB2EC" : isBizFn(expanded[i]) ? "\uC5C5\uCCB4" : "\uC77C\uBC18"; });
     downloadWorkbook(rows, "Orders", nextFilename("\uC8FC\uBB38\uBAA9\uB85D"), cols1, (row, i) => {
-      return isBizFn(expanded[i]) ? "FAEEDA" : "FFFFFF";
+      return orderIsDirect(expanded[i], vendors) ? "EFEAF8" : isBizFn(expanded[i]) ? "FAEEDA" : "FFFFFF";
     }, { xlsx: true });
     const boxCount = expanded.length;
     const idsToAdvance = targets.filter((o) => o.status === "pending").map((o) => o.id);
@@ -21127,9 +21132,9 @@ ${FRIDAY_NOTE}` : FRIDAY_NOTE;
     };
     const GB2 = "\uAD6C\uBD84 (\uC77C\uBC18 /\uC5C5\uCCB4)";
     const cols2 = (orderTemplate || []).includes(GB2) ? orderTemplate : [...(orderTemplate || []), GB2];
-    rows.forEach((r, i) => { r[GB2] = isBizFn2(expanded[i]) ? "\uC5C5\uCCB4" : "\uC77C\uBC18"; });
+    rows.forEach((r, i) => { r[GB2] = orderIsDirect(expanded[i], vendors) ? "\uC9C1\uC811\uBC30\uB2EC" : isBizFn2(expanded[i]) ? "\uC5C5\uCCB4" : "\uC77C\uBC18"; });
     downloadWorkbook(rows, "Orders", nextFilename("\uC8FC\uBB38\uBAA9\uB85D"), cols2, (row, i) => {
-      return isBizFn2(expanded[i]) ? "FAEEDA" : "FFFFFF";
+      return orderIsDirect(expanded[i], vendors) ? "EFEAF8" : isBizFn2(expanded[i]) ? "FAEEDA" : "FFFFFF";
     }, { xlsx: true });
     const boxCount = expanded.length;
     const idsToAdvance = list.filter((o) => o.status === "pending").map((o) => o.id);
